@@ -265,6 +265,12 @@ def copy_image_to_clipboard(img):
 
 APP_NAME = "Image Measure Tool"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+# ProjectTab.load_clipboard_image()'s display name for a pasted image --
+# there's no real file behind it, so this prefix is also how
+# ProjectTab.snapshot()/App._build_tab_from_entry recognize one (see
+# both) to embed/recover its bytes directly instead of trying to re-read
+# a file that never existed.
+PASTED_IMAGE_PREFIX = "Pasted image "
 
 AXIS_COLORS = {
     "red": {"axis": "X", "hex": "#e53935", "select_hex": "#ff8a80"},
@@ -1353,7 +1359,7 @@ class ProjectTab(ttk.Frame):
         except Exception as exc:
             messagebox.showerror("Could not load pasted image", str(exc))
             return False
-        display_path = f"Pasted image {time.strftime('%Y-%m-%d %H.%M.%S')}"
+        display_path = f"{PASTED_IMAGE_PREFIX}{time.strftime('%Y-%m-%d %H.%M.%S')}"
         self._reset_after_image_load(display_path)
         self.fit_to_window()
         self.redraw()
@@ -3338,7 +3344,7 @@ class ProjectTab(ttk.Frame):
     def snapshot(self):
         """Everything needed to restore this tab exactly, even if it was
         never explicitly saved as a project -- used for session autosave."""
-        return {
+        data = {
             "image_path": self.image_path,
             "project_path": self.project_path,
             "rotation_turns": self.rotation_turns,
@@ -3349,6 +3355,17 @@ class ProjectTab(ttk.Frame):
             "ellipses": [el.to_dict() for el in self.ellipses],
             "axis_display_mode": self.axis_display_mode,
         }
+        # A pasted/clipboard image (load_clipboard_image) has no real
+        # file at image_path to re-read on the next launch -- there's
+        # nowhere else its bytes exist, so without this it would come
+        # back as a permanently-blank tab (what was happening before
+        # this). Embed its bytes directly here, the same way a Saved
+        # Project or Workspace always does. A normal file-backed tab
+        # skips this -- image_path is still a real file -- to keep the
+        # routine autosave small and fast, same as always.
+        if self.image_bytes_cache and not (self.image_path and os.path.isfile(self.image_path)):
+            data["image_data"] = base64.b64encode(self.image_bytes_cache).decode("ascii")
+        return data
 
 
 class App:
@@ -4765,7 +4782,13 @@ class App:
             title = tab.display_name()
             self.update_tab_title(tab)
             if recovered_from:
-                note = f"'{title}' had moved -- {recovered_from}"
+                if img_path and img_path.startswith(PASTED_IMAGE_PREFIX):
+                    # Never a real file to begin with -- "had moved" would
+                    # be a strange thing to tell someone about a pasted
+                    # image.
+                    note = f"'{title}' restored from its embedded copy"
+                else:
+                    note = f"'{title}' had moved -- {recovered_from}"
         elif img_path:
             note = f"couldn't find '{os.path.basename(img_path)}' -- that tab is blank"
 
