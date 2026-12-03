@@ -2809,9 +2809,22 @@ class ProjectTab(ttk.Frame):
                                      fill=outline, outline="white", tags=("handle",))
 
         value, unit, mode, denom = self.effective_display(ln)
-        label = f"#{ln.id} {self.format_display(value, unit, mode, denom) if value is not None else '? (uncalibrated)'}"
-        if ln.known_length:
-            label += " [known]"
+        value_text = (self.format_display(value, unit, mode, denom)
+                      if value is not None else "? (uncalibrated)")
+        if self.app.show_label_details.get():
+            # Normal, full label -- which line this is and whether its
+            # length came from a known-length entry vs. being computed
+            # from the axis calibration.
+            label = f"#{ln.id} {value_text}"
+            if ln.known_length:
+                label += " [known]"
+        else:
+            # Settings > Show Line Details in Labels, unchecked: just the
+            # measurement itself -- for showing the tool to someone who'd
+            # otherwise be confused by "#5 ... [known]" (what's a line
+            # number? known compared to what?) rather than the actual
+            # measurement they care about.
+            label = value_text
         mx, my = (x1 + x2) / 2, (y1 + y2) / 2
         text_id = self.canvas.create_text(mx, my - 12, text=label, fill=self.app.text_color.get(),
                                            font=("", 9, "bold"), tags=("label",))
@@ -3394,6 +3407,13 @@ class App:
         self.text_color.trace_add("write", self._on_text_style_change)
         self.text_bg_color = tk.StringVar(value=DEFAULT_TEXT_BG_COLOR)
         self.text_bg_color.trace_add("write", self._on_text_style_change)
+        # Settings > Show Line Details in Labels -- unchecked, a label
+        # shows just the measurement ("150 in") instead of "#5 150 in
+        # [known]", for presenting the tool to someone who'd otherwise be
+        # confused by the line number / "[known]" jargon. See
+        # ProjectTab._draw_line.
+        self.show_label_details = tk.BooleanVar(value=True)
+        self.show_label_details.trace_add("write", self._on_text_style_change)
         # Snap Mode (toggled by the 'S' key, the toolbar checkbutton, or the
         # Edit menu) -- while on, placing or moving a vertex (drawing a new
         # line's endpoints, or Shift-dragging an existing one) pulls it onto
@@ -3555,6 +3575,8 @@ class App:
         textbgmenu.add_separator()
         textbgmenu.add_command(label="Custom...", command=self._pick_text_bg_color)
         settingsmenu.add_cascade(label="Text Background", menu=textbgmenu)
+        settingsmenu.add_checkbutton(label="Show Line Number / [known] in Labels",
+                                      variable=self.show_label_details)
         menubar.add_cascade(label="Settings", menu=settingsmenu)
 
         helpmenu = tk.Menu(menubar, tearoff=0)
@@ -4599,6 +4621,7 @@ class App:
                     "default_display_mode": self.default_display_mode.get(),
                     "text_color": self.text_color.get(),
                     "text_bg_color": self.text_bg_color.get(),
+                    "show_label_details": self.show_label_details.get(),
                     "window_geometry": self.root.geometry(),
                     "window_state": window_state,
                     "snap_mode": self.snap_mode.get(),
@@ -4770,6 +4793,8 @@ class App:
         if text_bg == "" or text_bg == TEXT_BG_MATCH_LINE or \
                 (isinstance(text_bg, str) and hex_color_re.match(text_bg)):
             self.text_bg_color.set(text_bg)
+        if isinstance(data.get("show_label_details"), bool):
+            self.show_label_details.set(data["show_label_details"])
         if isinstance(data.get("snap_mode"), bool):
             self.snap_mode.set(data["snap_mode"])
         if data.get("open_dialog_geometry"):
