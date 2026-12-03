@@ -74,7 +74,7 @@ def resource_path(relative_path):
     base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 from fractions import Fraction
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, colorchooser
 
 try:
     from PIL import Image, ImageTk, ImageOps, ImageGrab
@@ -301,6 +301,21 @@ FRACTION_DENOMINATOR_CHOICES = [2, 4, 8, 16, 32, 64]
 DEFAULT_FRACTION_DENOMINATOR = 32
 DISPLAY_MODE_CHOICES = ["decimal", "fraction"]
 DEFAULT_DISPLAY_MODE = "decimal"
+# Settings > Text Color / Text Background -- the color of each line's
+# length label drawn on the photo, and an optional solid highlight behind
+# it (see ProjectTab._draw_line). "" for the background means no
+# highlight -- transparent, showing the photo through, same as always.
+# TEXT_BG_MATCH_LINE is a third option alongside "transparent" and a
+# fixed color: the highlight behind EACH label takes on that particular
+# line's own color (red/green/blue/orange, selected-brighter and all),
+# rather than one color for every label.
+TEXT_COLOR_CHOICES = [("White", "#ffffff"), ("Black", "#000000"),
+                       ("Yellow", "#ffff00"), ("Red", "#ff4040")]
+DEFAULT_TEXT_COLOR = "#ffffff"
+TEXT_BG_MATCH_LINE = "match_line"
+TEXT_BG_COLOR_CHOICES = [("Yellow", "#ffff00"), ("White", "#ffffff"),
+                          ("Black", "#000000"), ("Green", "#80ff80")]
+DEFAULT_TEXT_BG_COLOR = ""
 HANDLE_RADIUS = 5
 HIT_TOLERANCE = 6  # pixels, in canvas/screen space
 CLICK_MOVE_THRESHOLD = 4  # canvas pixels of movement that turns a click into a drag
@@ -2798,8 +2813,26 @@ class ProjectTab(ttk.Frame):
         if ln.known_length:
             label += " [known]"
         mx, my = (x1 + x2) / 2, (y1 + y2) / 2
-        self.canvas.create_text(mx, my - 12, text=label, fill="white",
-                                 font=("", 9, "bold"), tags=("label",))
+        text_id = self.canvas.create_text(mx, my - 12, text=label, fill=self.app.text_color.get(),
+                                           font=("", 9, "bold"), tags=("label",))
+        bg_color = self.app.text_bg_color.get()
+        if bg_color == TEXT_BG_MATCH_LINE:
+            bg_color = outline  # this line's own color (brighter if selected)
+        if bg_color:
+            # A solid rectangle behind the text, like a highlighter --
+            # Tk's canvas text items have no background option of their
+            # own, so this draws one sized to the text's own bounding box
+            # (plus a little padding) and lowers it below the text.
+            # "Transparent" (text_bg_color == "") just skips this
+            # entirely, same as the original look.
+            pad = 2
+            bbox = self.canvas.bbox(text_id)
+            if bbox:
+                bx0, by0, bx1, by1 = bbox
+                rect_id = self.canvas.create_rectangle(
+                    bx0 - pad, by0 - pad, bx1 + pad, by1 + pad,
+                    fill=bg_color, outline="", tags=("label",))
+                self.canvas.tag_lower(rect_id, text_id)
 
     def _update_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -3352,6 +3385,15 @@ class App:
         # Display section's own mode dropdown is for, per line).
         self.default_display_mode = tk.StringVar(value=DEFAULT_DISPLAY_MODE)
         self.default_display_mode.trace_add("write", self._on_default_display_mode_change)
+        # Settings > Text Color / Text Background -- see TEXT_COLOR_CHOICES
+        # above and ProjectTab._draw_line. text_bg_color == "" means no
+        # highlight behind the label at all (transparent, the original
+        # look) -- any other value is drawn as a solid rectangle behind
+        # the text, like a highlighter.
+        self.text_color = tk.StringVar(value=DEFAULT_TEXT_COLOR)
+        self.text_color.trace_add("write", self._on_text_style_change)
+        self.text_bg_color = tk.StringVar(value=DEFAULT_TEXT_BG_COLOR)
+        self.text_bg_color.trace_add("write", self._on_text_style_change)
         # Snap Mode (toggled by the 'S' key, the toolbar checkbutton, or the
         # Edit menu) -- while on, placing or moving a vertex (drawing a new
         # line's endpoints, or Shift-dragging an existing one) pulls it onto
@@ -3497,6 +3539,22 @@ class App:
         displaymenu.add_radiobutton(label="Fraction", variable=self.default_display_mode,
                                      value="fraction")
         settingsmenu.add_cascade(label="Default Display Mode", menu=displaymenu)
+        textcolormenu = tk.Menu(settingsmenu, tearoff=0)
+        for name, hexval in TEXT_COLOR_CHOICES:
+            textcolormenu.add_radiobutton(label=name, variable=self.text_color, value=hexval)
+        textcolormenu.add_separator()
+        textcolormenu.add_command(label="Custom...", command=self._pick_text_color)
+        settingsmenu.add_cascade(label="Text Color", menu=textcolormenu)
+        textbgmenu = tk.Menu(settingsmenu, tearoff=0)
+        textbgmenu.add_radiobutton(label="Transparent (no highlight)",
+                                    variable=self.text_bg_color, value="")
+        textbgmenu.add_radiobutton(label="Match Line Color",
+                                    variable=self.text_bg_color, value=TEXT_BG_MATCH_LINE)
+        for name, hexval in TEXT_BG_COLOR_CHOICES:
+            textbgmenu.add_radiobutton(label=name, variable=self.text_bg_color, value=hexval)
+        textbgmenu.add_separator()
+        textbgmenu.add_command(label="Custom...", command=self._pick_text_bg_color)
+        settingsmenu.add_cascade(label="Text Background", menu=textbgmenu)
         menubar.add_cascade(label="Settings", menu=settingsmenu)
 
         helpmenu = tk.Menu(menubar, tearoff=0)
@@ -3894,6 +3952,25 @@ class App:
         tab = self.active_tab()
         if tab:
             tab.populate_known_length_field()
+
+    def _on_text_style_change(self, *args):
+        # Every open tab's labels use the same color/background setting --
+        # redraw all of them so a change takes effect everywhere at once,
+        # the same as _on_fraction_denominator_change above.
+        for tab in self._all_tabs():
+            tab.redraw()
+
+    def _pick_text_color(self):
+        _, hexval = colorchooser.askcolor(
+            color=self.text_color.get() or DEFAULT_TEXT_COLOR, title="Text Color")
+        if hexval:
+            self.text_color.set(hexval)
+
+    def _pick_text_bg_color(self):
+        _, hexval = colorchooser.askcolor(
+            color=self.text_bg_color.get() or "#ffff00", title="Text Background Color")
+        if hexval:
+            self.text_bg_color.set(hexval)
 
     def _on_tab_key(self, event, direction=1):
         tab = self.active_tab()
@@ -4520,6 +4597,8 @@ class App:
                     "default_unit": self.default_unit.get(),
                     "fraction_denominator": self.fraction_denominator.get(),
                     "default_display_mode": self.default_display_mode.get(),
+                    "text_color": self.text_color.get(),
+                    "text_bg_color": self.text_bg_color.get(),
                     "window_geometry": self.root.geometry(),
                     "window_state": window_state,
                     "snap_mode": self.snap_mode.get(),
@@ -4684,6 +4763,13 @@ class App:
             self.fraction_denominator.set(data["fraction_denominator"])
         if data.get("default_display_mode") in DISPLAY_MODE_CHOICES:
             self.default_display_mode.set(data["default_display_mode"])
+        hex_color_re = re.compile(r"^#[0-9a-fA-F]{6}$")
+        if isinstance(data.get("text_color"), str) and hex_color_re.match(data["text_color"]):
+            self.text_color.set(data["text_color"])
+        text_bg = data.get("text_bg_color")
+        if text_bg == "" or text_bg == TEXT_BG_MATCH_LINE or \
+                (isinstance(text_bg, str) and hex_color_re.match(text_bg)):
+            self.text_bg_color.set(text_bg)
         if isinstance(data.get("snap_mode"), bool):
             self.snap_mode.set(data["snap_mode"])
         if data.get("open_dialog_geometry"):
