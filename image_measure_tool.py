@@ -89,6 +89,180 @@ try:
 except ImportError:
     DND_AVAILABLE = False
 
+
+def _capture_window_image(hwnd):
+    """Render a window's own client area directly, via the Win32
+    PrintWindow API -- NOT a desktop screen capture (which is what
+    ImageGrab.grab() does). A screen capture reads the composited desktop
+    through GDI's BitBlt, which comes back solid black for windows whose
+    content is rendered through the GPU/DirectComposition and, notably,
+    for ANY window when the session is a remote/virtual desktop (RDP,
+    VDI) -- the composited frame BitBlt would read from simply isn't
+    there to read. PrintWindow with PW_RENDERFULLCONTENT instead asks the
+    window to paint its own current content into a DC we provide,
+    bypassing the desktop compositor (and the screen) entirely, so it
+    works in both of those cases. Returns a PIL Image (RGB) of exactly
+    that window's client area. Raises on any failure -- callers show
+    that to the user (or fall back to a screen-capture attempt)."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                    ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+    # Every one of these has to have its argtypes/restype declared
+    # explicitly -- the same 64-bit handle/pointer truncation pitfall as
+    # copy_image_to_clipboard() below applies here too.
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    user32.PrintWindow.restype = wintypes.BOOL
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                                 ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    gdi32.GetDIBits.restype = ctypes.c_int
+
+    PW_CLIENTONLY = 0x00000001
+    PW_RENDERFULLCONTENT = 0x00000002
+
+    rect = RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        raise OSError("GetClientRect failed.")
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        raise OSError("The window has no visible client area right now.")
+
+    hwnd_dc = user32.GetDC(hwnd)
+    if not hwnd_dc:
+        raise OSError("GetDC failed.")
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        if not mem_dc:
+            raise OSError("CreateCompatibleDC failed.")
+        try:
+            bitmap = gdi32.CreateCompatibleBitmap(hwnd_dc, width, height)
+            if not bitmap:
+                raise OSError("CreateCompatibleBitmap failed.")
+            try:
+                old_obj = gdi32.SelectObject(mem_dc, bitmap)
+                try:
+                    if not user32.PrintWindow(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
+                        raise OSError("PrintWindow failed.")
+                    bmi = BITMAPINFO()
+                    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+                    bmi.bmiHeader.biWidth = width
+                    bmi.bmiHeader.biHeight = -height  # negative = top-down rows
+                    bmi.bmiHeader.biPlanes = 1
+                    bmi.bmiHeader.biBitCount = 32
+                    bmi.bmiHeader.biCompression = 0  # BI_RGB
+                    buf = ctypes.create_string_buffer(width * height * 4)
+                    lines = gdi32.GetDIBits(mem_dc, bitmap, 0, height, buf,
+                                             ctypes.byref(bmi), 0)  # DIB_RGB_COLORS
+                    if lines == 0:
+                        raise OSError("GetDIBits failed.")
+                    return Image.frombuffer(
+                        "RGB", (width, height), buf.raw, "raw", "BGRX", 0, 1).copy()
+                finally:
+                    gdi32.SelectObject(mem_dc, old_obj)
+            finally:
+                gdi32.DeleteObject(bitmap)
+        finally:
+            gdi32.DeleteDC(mem_dc)
+    finally:
+        user32.ReleaseDC(hwnd, hwnd_dc)
+
+
+def copy_image_to_clipboard(img):
+    """Put a PIL Image onto the system clipboard as a picture, so it can
+    be pasted into another app (chat, email, a document, etc.). Windows
+    only -- Pillow itself has no cross-platform "write an image to the
+    clipboard" call (only ImageGrab.grabclipboard() for reading one), so
+    this talks to the Win32 clipboard directly via ctypes: encode the
+    image as a BMP, strip off BMP's 14-byte file header (the clipboard
+    wants a bare DIB, not a full .bmp file), copy that into clipboard-
+    owned moveable memory, and hand it to SetClipboardData as CF_DIB.
+    Raises on any failure -- callers show that to the user."""
+    import ctypes
+    from ctypes import wintypes
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, "BMP")
+    dib = buf.getvalue()[14:]
+
+    CF_DIB = 8
+    GMEM_MOVEABLE = 0x0002
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    # ctypes.windll functions default to a 32-bit int return type unless
+    # told otherwise -- on 64-bit Windows, GlobalAlloc/GlobalLock actually
+    # return 64-bit handles/pointers, so leaving these as the default
+    # silently TRUNCATES them to garbage addresses. That's what caused
+    # "access violation writing 0x...020": memmove() got handed a
+    # truncated, bogus pointer instead of the real memory block. Every
+    # handle/pointer here has to be declared as c_void_p explicitly.
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    if not user32.OpenClipboard(None):
+        raise OSError("Could not open the clipboard (another app may be using it).")
+    try:
+        user32.EmptyClipboard()
+        h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+        if not h_mem:
+            raise MemoryError("Could not allocate clipboard memory.")
+        ptr = kernel32.GlobalLock(h_mem)
+        if not ptr:
+            raise MemoryError("Could not lock clipboard memory.")
+        try:
+            ctypes.memmove(ptr, dib, len(dib))
+        finally:
+            kernel32.GlobalUnlock(h_mem)
+        if not user32.SetClipboardData(CF_DIB, h_mem):
+            raise OSError("SetClipboardData failed.")
+    finally:
+        user32.CloseClipboard()
+
 APP_NAME = "Image Measure Tool"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 
@@ -1341,6 +1515,28 @@ class ProjectTab(ttk.Frame):
         self._update_temp_line(*anchor, px, py, False)
 
     # ------------------------------------------------------- coord helpers
+    def visible_image_rect(self):
+        """The on-screen rectangle (canvas-local pixel coords, clipped to
+        the canvas's own current size) that the photo itself actually
+        occupies right now -- i.e. without the canvas's own dark
+        background showing through as letterboxing on whichever side(s)
+        the image doesn't fill (e.g. after Fit to Window, when the
+        photo's aspect ratio doesn't match the window's). Used by Copy
+        Image so what gets copied is just the photo, not the canvas's
+        padding around it. Returns (x0, y0, x1, y1) ints, or None if
+        there's no image or it's entirely scrolled out of view."""
+        if not self.pil_image:
+            return None
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        x0, y0 = self.img_to_canvas(0, 0)
+        x1, y1 = self.img_to_canvas(self.pil_image.width, self.pil_image.height)
+        x0, x1 = max(0, min(x0, x1)), min(cw, max(x0, x1))
+        y0, y1 = max(0, min(y0, y1)), min(ch, max(y0, y1))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return (round(x0), round(y0), round(x1), round(y1))
+
     def img_to_canvas(self, x, y):
         return (x - self.view_x) * self.scale, (y - self.view_y) * self.scale
 
@@ -2917,6 +3113,42 @@ class ProjectTab(ttk.Frame):
         self.mark_dirty()
         self.redraw()
 
+    def copy_selected_lines(self):
+        """Returns Line.to_dict()s for the current selection, or [] if
+        nothing's selected -- the App-level Ctrl+C handler uses an empty
+        result to mean "copy the whole image instead" (see
+        _copy_image_shortcut)."""
+        return [ln.to_dict() for ln in self.lines if ln.id in self.selected_line_ids]
+
+    def paste_lines(self, line_dicts):
+        """Duplicate the given Line.to_dict()s into THIS tab (may be a
+        different tab than they were copied from) -- offset slightly from
+        their original position so the copy doesn't land exactly on top
+        of (and so be indistinguishable from) the original, then select
+        the new copy so it's ready to drag into place. Each gets a fresh
+        id (never the original's -- pasting back into the SAME tab it was
+        copied from would otherwise collide with the still-existing
+        original) and drops any parallel_to link, since that pointed at a
+        specific original line that may not even exist in this tab."""
+        if not line_dicts:
+            return
+        self._push_undo()
+        offset = 20  # image pixels -- enough to be visibly separate at most zoom levels
+        new_ids = []
+        for d in line_dicts:
+            ln = Line(d["color"], d["x1"] + offset, d["y1"] + offset,
+                       d["x2"] + offset, d["y2"] + offset,
+                       known_length=d.get("known_length"), unit=d.get("unit"),
+                       parallel_to=None,
+                       display_mode=d.get("display_mode"), display_unit=d.get("display_unit"),
+                       display_denominator=d.get("display_denominator"))
+            self.lines.append(ln)
+            new_ids.append(ln.id)
+        self.selected_line_ids = new_ids
+        self.mark_dirty()
+        self.redraw()
+        self.app.set_status(f"Pasted {len(new_ids)} line{'s' if len(new_ids) != 1 else ''}.")
+
     # ------------------------------------------------------------- project
     def save_project(self):
         if self.project_path:
@@ -3127,6 +3359,14 @@ class App:
         # line's body, within the usual hit-test tolerance. See
         # ProjectTab._apply_snap.
         self.snap_mode = tk.BooleanVar(value=False)
+        # Ctrl+C/Ctrl+V's line clipboard (see _copy_image_shortcut/
+        # _paste_image_shortcut) -- a list of Line.to_dict()s. Separate
+        # from the system clipboard entirely: copying a SELECTED line
+        # duplicates just that line's data, never touches the system
+        # image clipboard, and pasting it back only ever adds it to the
+        # active tab in place -- it never opens/reuses a tab the way
+        # pasting an IMAGE does, since there's nothing to "open" here.
+        self.line_clipboard = []
         # The last workspace file (.imtw, File > Save/Open All Tabs) saved
         # to or opened from -- lets "Save All Tabs" re-save in place
         # without asking for a filename every time, same as a per-tab
@@ -3178,6 +3418,8 @@ class App:
         self.root.bind("<Control-Shift-S>", lambda e: self.save_workspace())
         self.root.bind("<Control-v>", self._paste_image_shortcut)
         self.root.bind("<Control-V>", self._paste_image_shortcut)
+        self.root.bind("<Control-c>", self._copy_image_shortcut)
+        self.root.bind("<Control-C>", self._copy_image_shortcut)
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_app_close)
 
@@ -3214,6 +3456,8 @@ class App:
         filemenu.add_separator()
         filemenu.add_command(label="Export Measurements (CSV)...",
                               command=lambda: self._dispatch("export_csv"))
+        filemenu.add_command(label="Copy Image (with Lines)", command=self.copy_canvas_to_clipboard,
+                              accelerator="Ctrl+C")
         filemenu.add_separator()
         filemenu.add_command(label="Quit", command=self.on_app_close)
         menubar.add_cascade(label="File", menu=filemenu)
@@ -3387,6 +3631,7 @@ class App:
         ttk.Button(bar, text="Zoom Out", command=lambda: self._dispatch("zoom", 0.8)).pack(side="left", padx=2)
         ttk.Button(bar, text="Fit", command=lambda: self._dispatch("fit_to_window")).pack(side="left", padx=2)
         ttk.Button(bar, text="Rotate 90°", command=lambda: self._dispatch("rotate_image")).pack(side="left", padx=2)
+        ttk.Button(bar, text="Copy Image (Ctrl+C)", command=self.copy_canvas_to_clipboard).pack(side="left", padx=2)
         self.parallel_button = ttk.Button(
             bar, text="Make Parallel (P)",
             command=lambda: self._dispatch("toggle_make_parallel"))
@@ -3703,10 +3948,14 @@ class App:
         return "break"
 
     def _paste_image_shortcut(self, event=None):
-        """Ctrl+V pastes whatever image is on the clipboard into a tab --
-        guarded the same way as 'P'/'S' so pasting text into the known-
-        length field or a Display combo still works normally instead of
-        being hijacked into an image paste."""
+        """Ctrl+V -- guarded the same way as 'P'/'S' so pasting text into
+        the known-length field or a Display combo still works normally
+        instead of being hijacked. If Ctrl+C last copied a selected LINE
+        (rather than the whole image), this pastes a duplicate of that
+        line into the active tab instead -- never opening/reusing a tab
+        for it the way an image paste does, since duplicating a line is
+        squarely a "this tab, right now" action. Otherwise, same as File >
+        Paste Image: whatever image is on the system clipboard."""
         tab = self.active_tab()
         guarded = ()
         if tab is not None:
@@ -3714,7 +3963,35 @@ class App:
                        tab.display_unit_box, tab.display_denominator_box)
         if self.root.focus_get() in guarded:
             return None
+        if self.line_clipboard and tab is not None:
+            tab.paste_lines(self.line_clipboard)
+            return None
         self.paste_image_from_clipboard()
+        return None
+
+    def _copy_image_shortcut(self, event=None):
+        """Ctrl+C -- guarded the same way as Ctrl+V/'P'/'S' so copying
+        selected text out of the known-length field or a Display combo
+        still works normally instead of being hijacked. If the active tab
+        has a line (or lines) selected, this copies ONLY that line's data
+        -- not the whole image -- onto an internal clipboard that Ctrl+V
+        then pastes a duplicate of (see _paste_image_shortcut); otherwise,
+        same as File > Copy Image (with Lines): the current canvas (photo
+        + every line/label) to the system clipboard as a picture."""
+        tab = self.active_tab()
+        guarded = ()
+        if tab is not None:
+            guarded = (tab.known_length_entry, tab.known_unit_box, tab.display_mode_box,
+                       tab.display_unit_box, tab.display_denominator_box)
+        if self.root.focus_get() in guarded:
+            return None
+        if tab is not None and tab.selected_line_ids:
+            self.line_clipboard = tab.copy_selected_lines()
+            n = len(self.line_clipboard)
+            self.set_status(f"Copied {n} line{'s' if n != 1 else ''} "
+                             f"(Ctrl+V pastes a duplicate).")
+            return None
+        self.copy_canvas_to_clipboard()
         return None
 
     def _fit_to_window_shortcut(self, event=None):
@@ -3899,6 +4176,65 @@ class App:
         messagebox.showinfo("Nothing to paste",
                              "The clipboard doesn't contain an image right now. Copy "
                              "one (e.g. with the Snipping Tool) and try again.")
+
+    def copy_canvas_to_clipboard(self):
+        """Ctrl+C / toolbar button / File > Copy Image: copy exactly what's
+        currently shown in the active tab's canvas -- the photo plus every
+        line, label, and circle drawn on top of it -- to the clipboard as
+        a picture, ready to paste into another app. There's no separate
+        full-resolution render of the annotations -- this captures the
+        canvas as it's actually drawn on screen right now -- via
+        PrintWindow (_capture_window_image), which (unlike a plain screen
+        capture) still works correctly over a remote/virtual desktop
+        session or with GPU-composited content; a screen-grab is only
+        used as a fallback if that fails for some other reason. Either
+        way, the window has to actually be visible and not covered by
+        something else at the moment you trigger it -- the normal case,
+        since you're clicking a button or pressing a key in it."""
+        tab = self.active_tab()
+        if tab is None or not tab.pil_image:
+            messagebox.showinfo("Nothing to copy", "Open an image first.")
+            return
+        if sys.platform != "win32":
+            messagebox.showinfo("Not supported here",
+                                 "Copy Image to the clipboard is currently only "
+                                 "supported on Windows.")
+            return
+        canvas = tab.canvas
+        canvas.update_idletasks()
+        cw, ch = canvas.winfo_width(), canvas.winfo_height()
+        if cw <= 1 or ch <= 1:
+            messagebox.showinfo("Nothing to copy", "Open an image first.")
+            return
+        try:
+            window_img = _capture_window_image(self.root.winfo_id())
+            off_x = canvas.winfo_rootx() - self.root.winfo_rootx()
+            off_y = canvas.winfo_rooty() - self.root.winfo_rooty()
+            shot = window_img.crop((off_x, off_y, off_x + cw, off_y + ch))
+        except Exception:
+            # Fall back to a plain screen capture of just the canvas's
+            # on-screen rectangle -- not as reliable (see
+            # _capture_window_image's docstring) but better than failing
+            # outright if PrintWindow itself didn't work for some reason.
+            x, y = canvas.winfo_rootx(), canvas.winfo_rooty()
+            try:
+                shot = ImageGrab.grab(bbox=(x, y, x + cw, y + ch))
+            except Exception as exc:
+                messagebox.showerror("Could not capture the image", str(exc))
+                return
+        visible_rect = tab.visible_image_rect()
+        if visible_rect is not None:
+            # Trim off the canvas's own background showing as letterboxing
+            # around the photo (e.g. after Fit to Window with a photo
+            # whose aspect ratio doesn't match the window's) -- copy just
+            # the photo itself, not its surrounding padding.
+            shot = shot.crop(visible_rect)
+        try:
+            copy_image_to_clipboard(shot)
+        except Exception as exc:
+            messagebox.showerror("Could not copy to clipboard", str(exc))
+            return
+        self.set_status("Copied the current view (with lines and labels) to the clipboard.")
 
     # -------------------------------------------------------------- open...
     # One unified "Open..." for both a .imt project AND a .imtw workspace
