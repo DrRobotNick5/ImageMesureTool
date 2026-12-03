@@ -77,7 +77,7 @@ from fractions import Fraction
 from tkinter import ttk, filedialog, messagebox
 
 try:
-    from PIL import Image, ImageTk, ImageOps
+    from PIL import Image, ImageTk, ImageOps, ImageGrab
 except ImportError:
     raise SystemExit(
         "Pillow is required. Install it with:\n\n    pip install pillow\n"
@@ -1147,6 +1147,29 @@ class ProjectTab(ttk.Frame):
             messagebox.showerror("Could not read the image embedded in this project", str(exc))
             return False
         self._reset_after_image_load(display_path)
+        return True
+
+    def load_clipboard_image(self, img):
+        """Load a PIL Image grabbed straight from the clipboard -- e.g. a
+        Windows Snipping Tool capture, or a browser/Explorer "Copy Image"
+        -- into this tab, the same way load_image_path() loads a file from
+        disk. There's no file on disk behind it, so it's re-encoded to PNG
+        bytes once up front and from then on treated exactly like any
+        other image's raw file bytes (including re-embedding in a Save
+        Project)."""
+        try:
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            self._apply_loaded_bytes(buf.getvalue())
+        except Exception as exc:
+            messagebox.showerror("Could not load pasted image", str(exc))
+            return False
+        display_path = f"Pasted image {time.strftime('%Y-%m-%d %H.%M.%S')}"
+        self._reset_after_image_load(display_path)
+        self.fit_to_window()
+        self.redraw()
+        self.app.set_status(f"Loaded pasted image from clipboard "
+                             f"({self.pil_image.width}x{self.pil_image.height}px)")
         return True
 
     def fit_to_window(self):
@@ -3153,6 +3176,8 @@ class App:
         # multi-tab operations share the same letter with Shift added.
         self.root.bind("<Control-Shift-O>", lambda e: self.open_recent_dialog())
         self.root.bind("<Control-Shift-S>", lambda e: self.save_workspace())
+        self.root.bind("<Control-v>", self._paste_image_shortcut)
+        self.root.bind("<Control-V>", self._paste_image_shortcut)
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_app_close)
 
@@ -3167,6 +3192,8 @@ class App:
         filemenu = tk.Menu(menubar, tearoff=0)
         filemenu.add_command(label="New Tab", command=self.new_tab, accelerator="Ctrl+T")
         filemenu.add_command(label="Open Image...", command=self.open_image, accelerator="Ctrl+O")
+        filemenu.add_command(label="Paste Image", command=self.paste_image_from_clipboard,
+                              accelerator="Ctrl+V")
         filemenu.add_separator()
         # One unified "Open..." for both a .imt project and a .imtw
         # workspace -- open_path() (which this dialog funnels through)
@@ -3675,6 +3702,21 @@ class App:
                          f"{'snaps to nearby lines/vertices' if self.snap_mode.get() else 'no longer snaps'}.")
         return "break"
 
+    def _paste_image_shortcut(self, event=None):
+        """Ctrl+V pastes whatever image is on the clipboard into a tab --
+        guarded the same way as 'P'/'S' so pasting text into the known-
+        length field or a Display combo still works normally instead of
+        being hijacked into an image paste."""
+        tab = self.active_tab()
+        guarded = ()
+        if tab is not None:
+            guarded = (tab.known_length_entry, tab.known_unit_box, tab.display_mode_box,
+                       tab.display_unit_box, tab.display_denominator_box)
+        if self.root.focus_get() in guarded:
+            return None
+        self.paste_image_from_clipboard()
+        return None
+
     def _fit_to_window_shortcut(self, event=None):
         """Space zooms/pans the active tab's photo to fit the window --
         same as clicking the toolbar's Fit button -- guarded the same way
@@ -3831,6 +3873,32 @@ class App:
         if not path:
             return
         self._open_into_tab(lambda tab: tab.load_image_path(path))
+
+    def paste_image_from_clipboard(self):
+        """Ctrl+V / File > Paste Image: grab whatever image is currently on
+        the clipboard -- most commonly a Windows Snipping Tool capture, or
+        a browser/Explorer "Copy Image" -- and load it into a tab, the same
+        place Open Image or a file drop would land it (reusing the current
+        tab if it's blank, otherwise a fresh one -- see _open_into_tab)."""
+        try:
+            data = ImageGrab.grabclipboard()
+        except Exception as exc:
+            messagebox.showerror("Could not read clipboard", str(exc))
+            return
+        if isinstance(data, Image.Image):
+            self._open_into_tab(lambda tab: tab.load_clipboard_image(data))
+            return
+        if isinstance(data, list) and data:
+            # Copying a FILE (e.g. in Explorer) rather than image data puts
+            # a list of path(s) on the clipboard instead of a PIL Image --
+            # handle that the same way a file drop would.
+            path = data[0]
+            if isinstance(path, str) and path.lower().endswith(IMAGE_EXTS):
+                self._open_into_tab(lambda tab: tab.load_image_path(path))
+                return
+        messagebox.showinfo("Nothing to paste",
+                             "The clipboard doesn't contain an image right now. Copy "
+                             "one (e.g. with the Snipping Tool) and try again.")
 
     # -------------------------------------------------------------- open...
     # One unified "Open..." for both a .imt project AND a .imtw workspace
