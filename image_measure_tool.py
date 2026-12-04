@@ -896,6 +896,8 @@ class ProjectTab(ttk.Frame):
         self.dirty = False                # unsaved changes since last Save Project / load
 
         self.pan_start = None             # (canvas_x, canvas_y, view_x, view_y) mid-drag
+        self._render_job = None           # pending coalesced re-render, see _schedule_render()
+        self._settle_job = None           # pending final full-quality re-render, see _schedule_render()
         self.lines = []                   # list[Line]
         self.ellipses = []                # list[Ellipse] -- circles-in-perspective
         self.selected_line_ids = []       # for compare / delete / calibrate
@@ -1397,7 +1399,7 @@ class ProjectTab(ttk.Frame):
         self.scale = new_scale
         self.view_x = ix - canvas_x / self.scale
         self.view_y = iy - canvas_y / self.scale
-        self._render_image()
+        self._schedule_render()
 
     def on_mousewheel(self, event):
         factor = 1.1 if event.delta > 0 else 0.9
@@ -1414,16 +1416,58 @@ class ProjectTab(ttk.Frame):
         sx, sy, start_vx, start_vy = self.pan_start
         self.view_x = start_vx - (event.x - sx) / self.scale
         self.view_y = start_vy - (event.y - sy) / self.scale
-        self._render_image()
+        self._schedule_render()
 
     def on_pan_end(self, event):
         self.pan_start = None
 
     def on_canvas_resize(self, event):
         if self.pil_image:
-            self._render_image()
+            self._schedule_render()
         else:
             self._show_placeholder()
+
+    def _schedule_render(self):
+        """Coalesce back-to-back pan/zoom/resize events into at most ONE
+        pending re-render, always using whatever scale/view is current
+        by the time it actually runs. A fast mouse wheel, or a quick
+        drag, fires many more of these events than a full re-render
+        (crop + resize + redraw the canvas) can keep up with -- without
+        this, each one blocks the UI thread in turn, so the display
+        visibly lags behind the input and only catches up once you stop
+        moving the mouse. Scheduling the actual render with after_idle,
+        and refusing to schedule a second one while one is still
+        pending, means a whole burst of events collapses into a single
+        render of wherever things ended up, instead of laboriously
+        rendering every intermediate step along the way.
+        That coalesced render also uses the cheaper BILINEAR filter
+        (fast=True) instead of LANCZOS, since it may need to run once per
+        mouse-wheel tick. A separate, final "settle" render at full
+        LANCZOS quality is scheduled too, pushed further out every time
+        this is called again -- so it only actually fires once you stop
+        interacting, leaving the image crisp rather than permanently
+        slightly soft."""
+        if self._render_job is None:
+            self._render_job = self.canvas.after_idle(self._run_scheduled_render)
+        if self._settle_job is not None:
+            self.canvas.after_cancel(self._settle_job)
+        self._settle_job = self.canvas.after(150, self._run_settle_render)
+
+    def _run_scheduled_render(self):
+        self._render_job = None
+        try:
+            if self.canvas.winfo_exists():
+                self._render_image(canvas_only=True, fast=True)
+        except tk.TclError:
+            pass
+
+    def _run_settle_render(self):
+        self._settle_job = None
+        try:
+            if self.canvas.winfo_exists():
+                self._render_image(canvas_only=True, fast=False)
+        except tk.TclError:
+            pass
 
     def rotate_image(self):
         """Rotate the loaded image 90 degrees clockwise, keeping every
@@ -1471,13 +1515,23 @@ class ProjectTab(ttk.Frame):
                 return factor, img
         return self.pyramid[0]
 
-    def _render_image(self):
+    def _render_image(self, canvas_only=False, fast=False):
         """Draw only the part of the image that's actually visible, resized
         to fit the canvas, using whichever pyramid level is just sharp
         enough for the current zoom. However far you're zoomed in or out,
         this never resizes more source pixels than the canvas itself has
         room for -- that's what keeps zooming smooth regardless of the
-        original photo's resolution."""
+        original photo's resolution.
+        `canvas_only` is passed straight through to redraw() -- see there
+        for why: panning/zooming calls this on every single mouse-move,
+        and none of them ever change a line's actual data, only how it's
+        currently drawn.
+        `fast` swaps the resize filter from LANCZOS to BILINEAR -- much
+        cheaper per frame, at the cost of a slightly softer image while
+        actively zooming/panning. Used only for the live, interactive
+        renders (see _schedule_render()), which fire on every single
+        mouse-wheel tick or drag step; a final LANCZOS pass fires shortly
+        after things stop moving, so the image still ends up crisp."""
         if not self.pil_image:
             return
         cw = max(1, self.canvas.winfo_width())
@@ -1502,7 +1556,7 @@ class ProjectTab(ttk.Frame):
             crop = src_img.crop((int(lx0), int(ly0), math.ceil(lx1), math.ceil(ly1)))
             out_w = max(1, round((cx1 - cx0) * self.scale))
             out_h = max(1, round((cy1 - cy0) * self.scale))
-            resized = crop.resize((out_w, out_h), Image.LANCZOS)
+            resized = crop.resize((out_w, out_h), Image.BILINEAR if fast else Image.LANCZOS)
             paste_x = round((cx0 - self.view_x) * self.scale)
             paste_y = round((cy0 - self.view_y) * self.scale)
             canvas_img.paste(resized, (paste_x, paste_y))
@@ -1510,7 +1564,7 @@ class ProjectTab(ttk.Frame):
         self.tk_image = ImageTk.PhotoImage(canvas_img)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor="nw", image=self.tk_image, tags=("bg",))
-        self.redraw()
+        self.redraw(canvas_only=canvas_only)
         self._restore_temp_line()
 
     def _restore_temp_line(self):
@@ -2760,7 +2814,20 @@ class ProjectTab(ttk.Frame):
             self.app.set_status("Selection cleared.")
 
     # -------------------------------------------------------------- redraw
-    def redraw(self):
+    def redraw(self, canvas_only=False):
+        """`canvas_only=True` skips the measurements tree, the axis-scale
+        labels, and the toolbar hint -- none of which depend on the
+        current view (pan position/zoom level), only on the lines'
+        actual data. Rebuilding the tree in particular means deleting and
+        re-inserting every row of a ttk.Treeview, which is slow -- doing
+        that on every single mouse-move event while panning or
+        mouse-wheel event while zooming (this is called from
+        _render_image(), which is itself called on every one of those)
+        is exactly what made panning/zooming feel laggy, worse the more
+        lines a tab has, even though not one of those operations ever
+        changes any line's data. Every caller that actually adds, edits,
+        deletes, or (de)selects a line still gets the default full
+        update -- only the pure view-manipulation path opts out."""
         if not self.pil_image:
             self._show_placeholder()
             return
@@ -2769,6 +2836,8 @@ class ProjectTab(ttk.Frame):
             self._draw_ellipse(el)
         for ln in self.lines:
             self._draw_line(ln)
+        if canvas_only:
+            return
         self._update_tree()
         self._update_axis_labels()
         self.app.refresh_toolbar_hint(self)
