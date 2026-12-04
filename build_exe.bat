@@ -5,7 +5,7 @@ REM terminal already cd'd into the ImageMesureTool folder).
 
 cd /d "%~dp0"
 
-python -m PyInstaller --onefile --windowed --icon=icon.ico --add-data "icon.ico;." --collect-data tkinterdnd2 --name ImageMeasureTool image_measure_tool.py
+python -m PyInstaller --onefile --windowed --icon=icon.ico --add-data "icon.ico;." --collect-data tkinterdnd2 --collect-all pymupdf --name ImageMeasureTool image_measure_tool.py
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

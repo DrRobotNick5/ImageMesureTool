@@ -89,6 +89,20 @@ try:
 except ImportError:
     DND_AVAILABLE = False
 
+try:
+    # PyMuPDF -- renders PDF pages to images for Import PDF Page. Newer
+    # versions want "import pymupdf"; older ones only ever had "fitz"
+    # (which newer versions still keep too, as a deprecated alias) --
+    # try the modern name first, fall back to the old one either way.
+    import pymupdf as fitz
+    PDF_AVAILABLE = True
+except ImportError:
+    try:
+        import fitz
+        PDF_AVAILABLE = True
+    except ImportError:
+        PDF_AVAILABLE = False
+
 
 def _capture_window_image(hwnd):
     """Render a window's own client area directly, via the Win32
@@ -271,6 +285,9 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 # both) to embed/recover its bytes directly instead of trying to re-read
 # a file that never existed.
 PASTED_IMAGE_PREFIX = "Pasted image "
+# Same idea, for ProjectTab.load_pdf_page() -- a rendered PDF page has no
+# real image file behind it either.
+PDF_PAGE_PREFIX = "PDF page: "
 
 AXIS_COLORS = {
     "red": {"axis": "X", "hex": "#e53935", "select_hex": "#ff8a80"},
@@ -1255,9 +1272,13 @@ class ProjectTab(ttk.Frame):
             if lower.endswith(IMAGE_EXTS):
                 self.app.handle_dropped_file(self, path)
                 return
+            if lower.endswith(".pdf"):
+                self.app.handle_dropped_pdf(self, path)
+                return
         messagebox.showinfo("Not recognized",
-                             "Drop an image file (jpg/png/bmp/tif/webp), a project "
-                             f"file ({PROJECT_EXT}), or a workspace file ({WORKSPACE_EXT}).")
+                             "Drop an image file (jpg/png/bmp/tif/webp), a PDF file, "
+                             f"a project file ({PROJECT_EXT}), or a workspace file "
+                             f"({WORKSPACE_EXT}).")
 
     def _apply_loaded_bytes(self, raw_bytes, rotation_turns=0):
         """Build self.pil_image (+ pyramid) from raw image FILE bytes --
@@ -1346,28 +1367,47 @@ class ProjectTab(ttk.Frame):
         self._reset_after_image_load(display_path)
         return True
 
-    def load_clipboard_image(self, img):
-        """Load a PIL Image grabbed straight from the clipboard -- e.g. a
-        Windows Snipping Tool capture, or a browser/Explorer "Copy Image"
-        -- into this tab, the same way load_image_path() loads a file from
-        disk. There's no file on disk behind it, so it's re-encoded to PNG
+    def load_rendered_image(self, img, display_path, label, error_title="Could not load image"):
+        """Load a PIL Image that was RENDERED/GENERATED rather than read
+        from a file on disk -- shared by load_clipboard_image() (a
+        clipboard paste) and load_pdf_page() (a rendered PDF page) -- the
+        same way load_image_path() loads a file from disk. There's no
+        file behind either of them, so the image is re-encoded to PNG
         bytes once up front and from then on treated exactly like any
-        other image's raw file bytes (including re-embedding in a Save
-        Project)."""
+        other image's raw file bytes, including re-embedding in a Save
+        Project AND in the lightweight session autosave (see snapshot(),
+        which embeds bytes for any tab whose image_path isn't a real file
+        on disk -- true for both of these, whatever display_path reads
+        as, as long as it doesn't happen to collide with a real path)."""
         try:
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             self._apply_loaded_bytes(buf.getvalue())
         except Exception as exc:
-            messagebox.showerror("Could not load pasted image", str(exc))
+            messagebox.showerror(error_title, str(exc))
             return False
-        display_path = f"{PASTED_IMAGE_PREFIX}{time.strftime('%Y-%m-%d %H.%M.%S')}"
         self._reset_after_image_load(display_path)
         self.fit_to_window()
         self.redraw()
-        self.app.set_status(f"Loaded pasted image from clipboard "
+        self.app.set_status(f"Loaded {label} "
                              f"({self.pil_image.width}x{self.pil_image.height}px)")
         return True
+
+    def load_clipboard_image(self, img):
+        """Load a PIL Image grabbed straight from the clipboard -- e.g. a
+        Windows Snipping Tool capture, or a browser/Explorer "Copy Image"."""
+        display_path = f"{PASTED_IMAGE_PREFIX}{time.strftime('%Y-%m-%d %H.%M.%S')}"
+        return self.load_rendered_image(img, display_path, "pasted image from clipboard",
+                                         error_title="Could not load pasted image")
+
+    def load_pdf_page(self, img, pdf_path, page_num, page_count):
+        """Load one rendered page of a PDF (see App.import_pdf_page()) --
+        img is already a plain RGB PIL Image by the time it gets here,
+        same as a rendered clipboard paste."""
+        display_path = f"{PDF_PAGE_PREFIX}{os.path.basename(pdf_path)} p{page_num}"
+        label = f"page {page_num} of {page_count} from {os.path.basename(pdf_path)}"
+        return self.load_rendered_image(img, display_path, label,
+                                         error_title="Could not load PDF page")
 
     def fit_to_window(self):
         if not self.pil_image:
@@ -3582,6 +3622,7 @@ class App:
         filemenu = tk.Menu(menubar, tearoff=0)
         filemenu.add_command(label="New Tab", command=self.new_tab, accelerator="Ctrl+T")
         filemenu.add_command(label="Open Image...", command=self.open_image, accelerator="Ctrl+O")
+        filemenu.add_command(label="Import PDF Page...", command=self.import_pdf_page)
         filemenu.add_command(label="Paste Image", command=self.paste_image_from_clipboard,
                               accelerator="Ctrl+V")
         filemenu.add_separator()
@@ -4336,6 +4377,175 @@ class App:
             return
         self._open_into_tab(lambda tab: tab.load_image_path(path))
 
+    def import_pdf_page(self):
+        """File > Import PDF Page...: pick a PDF, pick one page of it (and
+        how sharp to render it), and load that page into a tab exactly
+        like any other image -- for CAD drawings exported straight to
+        PDF, so there's no separate "export to PNG first" step."""
+        if not PDF_AVAILABLE:
+            messagebox.showerror(
+                "PDF support not installed",
+                "Reading PDFs needs the PyMuPDF package, which isn't "
+                "installed.\n\nInstall it with:\n\n    pip install pymupdf\n\n"
+                "then restart Image Measure Tool.")
+            return
+        path = filedialog.askopenfilename(
+            title="Import PDF Page", filetypes=[("PDF files", "*.pdf")])
+        if not path:
+            return
+        self.handle_dropped_pdf(None, path)
+
+    def handle_dropped_pdf(self, source_tab, path):
+        """Shared by File > Import PDF Page... (source_tab=None, path just
+        came from the Open dialog) and dropping a .pdf file onto a tab
+        (source_tab=that tab, so a blank one gets reused the same way a
+        dropped image would). Everything past "we have a path" -- open it,
+        ask which page/DPI, render, load -- is identical either way."""
+        if not PDF_AVAILABLE:
+            messagebox.showerror(
+                "PDF support not installed",
+                "Reading PDFs needs the PyMuPDF package, which isn't "
+                "installed.\n\nInstall it with:\n\n    pip install pymupdf\n\n"
+                "then restart Image Measure Tool.")
+            return
+        try:
+            doc = fitz.open(path)
+        except Exception as exc:
+            messagebox.showerror("Could not open PDF", str(exc))
+            return
+        try:
+            if doc.page_count < 1:
+                messagebox.showerror("Could not open PDF", "This PDF has no pages.")
+                return
+            choice = self._pick_pdf_page(doc, path)
+            if choice is None:
+                return
+            page_num, dpi = choice
+            try:
+                self.root.config(cursor="watch")
+                self.root.update_idletasks()
+                img = self._render_pdf_page(doc, page_num, dpi)
+            except Exception as exc:
+                messagebox.showerror("Could not render PDF page", str(exc))
+                return
+            finally:
+                self.root.config(cursor="")
+            page_count = doc.page_count
+        finally:
+            doc.close()
+        self._open_into_tab(lambda tab: tab.load_pdf_page(img, path, page_num, page_count),
+                             prefer_tab=source_tab)
+
+    def _render_pdf_page(self, doc, page_num, dpi):
+        """Render page `page_num` (1-indexed) of an open fitz.Document to a
+        plain RGB PIL Image, at the given DPI (72 DPI is a PDF's "native"
+        1:1 scale, so this is the zoom factor relative to that). Kept
+        separate from import_pdf_page() so it can be tested directly,
+        without driving the actual file-open/page-picker dialogs."""
+        page = doc.load_page(page_num - 1)
+        zoom = dpi / 72.0
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+    def _pick_pdf_page(self, doc, pdf_path):
+        """Modal dialog: which page of this PDF, and at what quality
+        (DPI). Returns (page_num, dpi), or None if cancelled. A live,
+        low-res preview updates as the page number changes, since a CAD
+        drawing set often has several similar-looking pages (assembly +
+        individual parts) where picking blind is a real risk of loading
+        the wrong one."""
+        page_count = doc.page_count
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Import PDF Page")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+
+        result = {"value": None}
+
+        main = ttk.Frame(dialog, padding=12)
+        main.pack(fill="both", expand=True)
+
+        ttk.Label(main, text=os.path.basename(pdf_path), font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(main, text=f"{page_count} page{'s' if page_count != 1 else ''}").pack(anchor="w")
+
+        row = ttk.Frame(main)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Label(row, text="Page:").pack(side="left")
+        page_var = tk.IntVar(value=1)
+        page_spin = ttk.Spinbox(row, from_=1, to=page_count, textvariable=page_var, width=6,
+                                 state="readonly" if page_count == 1 else "normal")
+        page_spin.pack(side="left", padx=(4, 16))
+
+        ttk.Label(row, text="Quality:").pack(side="left")
+        dpi_choices = ["100 DPI", "150 DPI", "200 DPI", "300 DPI", "400 DPI"]
+        dpi_var = tk.StringVar(value="200 DPI")
+        dpi_box = ttk.Combobox(row, textvariable=dpi_var, state="readonly", width=9,
+                                values=dpi_choices)
+        dpi_box.pack(side="left", padx=(4, 0))
+        ttk.Label(main, text="Higher quality gives a sharper, more precise "
+                              "image to measure from, but takes longer and "
+                              "makes a bigger file -- 300-400 DPI is worth it "
+                              "for fine print or small dimensions.",
+                  wraplength=320, foreground="#888888").pack(anchor="w", pady=(2, 0))
+
+        preview_label = ttk.Label(main, anchor="center")
+        preview_label.pack(pady=(10, 0))
+        preview_photo = {"image": None}  # keep a reference so it isn't GC'd
+        preview_job = {"id": None}
+
+        def render_preview():
+            preview_job["id"] = None
+            try:
+                page_num = max(1, min(page_count, int(page_var.get())))
+            except (tk.TclError, ValueError):
+                return
+            try:
+                thumb = self._render_pdf_page(doc, page_num, dpi=36)
+            except Exception:
+                return
+            thumb.thumbnail((320, 320))
+            photo = ImageTk.PhotoImage(thumb)
+            preview_photo["image"] = photo
+            preview_label.config(image=photo)
+
+        def schedule_preview(*_args):
+            if preview_job["id"] is not None:
+                dialog.after_cancel(preview_job["id"])
+            preview_job["id"] = dialog.after(120, render_preview)
+
+        page_var.trace_add("write", schedule_preview)
+        render_preview()
+
+        def parse_dpi():
+            return int(dpi_var.get().split()[0])
+
+        def on_import(event=None):
+            try:
+                page_num = max(1, min(page_count, int(page_var.get())))
+            except (tk.TclError, ValueError):
+                messagebox.showerror("Invalid page", "Enter a valid page number.", parent=dialog)
+                return
+            result["value"] = (page_num, parse_dpi())
+            dialog.destroy()
+
+        def on_cancel(event=None):
+            dialog.destroy()
+
+        btn_row = ttk.Frame(main)
+        btn_row.pack(fill="x", pady=(12, 0))
+        ttk.Button(btn_row, text="Cancel", command=on_cancel).pack(side="right")
+        ttk.Button(btn_row, text="Import", command=on_import).pack(side="right", padx=(0, 8))
+
+        dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+        dialog.bind("<Return>", on_import)
+        dialog.bind("<Escape>", on_cancel)
+        dialog.update_idletasks()
+        dialog.geometry(f"+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 60}")
+        dialog.grab_set()
+        page_spin.focus_set()
+        dialog.wait_window()
+        return result["value"]
+
     def paste_image_from_clipboard(self):
         """Ctrl+V / File > Paste Image: grab whatever image is currently on
         the clipboard -- most commonly a Windows Snipping Tool capture, or
@@ -4851,10 +5061,10 @@ class App:
             title = tab.display_name()
             self.update_tab_title(tab)
             if recovered_from:
-                if img_path and img_path.startswith(PASTED_IMAGE_PREFIX):
+                if img_path and img_path.startswith((PASTED_IMAGE_PREFIX, PDF_PAGE_PREFIX)):
                     # Never a real file to begin with -- "had moved" would
                     # be a strange thing to tell someone about a pasted
-                    # image.
+                    # image or a rendered PDF page.
                     note = f"'{title}' restored from its embedded copy"
                 else:
                     note = f"'{title}' had moved -- {recovered_from}"
