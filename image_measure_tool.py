@@ -77,7 +77,7 @@ from fractions import Fraction
 from tkinter import ttk, filedialog, messagebox, colorchooser
 
 try:
-    from PIL import Image, ImageTk, ImageOps, ImageGrab
+    from PIL import Image, ImageTk, ImageOps, ImageGrab, ImageFilter, ImageDraw
 except ImportError:
     raise SystemExit(
         "Pillow is required. Install it with:\n\n    pip install pillow\n"
@@ -342,6 +342,29 @@ DEFAULT_TEXT_BG_COLOR = ""
 HANDLE_RADIUS = 5
 HIT_TOLERANCE = 6  # pixels, in canvas/screen space
 CLICK_MOVE_THRESHOLD = 4  # canvas pixels of movement that turns a click into a drag
+# Super Snap Mode (ProjectTab._apply_edge_snap) -- snapping onto a visual
+# edge in the photo itself, rather than onto something already drawn.
+SUPER_SNAP_RADIUS = 14  # canvas px search radius -- a bit larger than
+                          # HIT_TOLERANCE, since an edge worth jumping to is
+                          # rarely exactly under the cursor the way an
+                          # existing vertex is.
+SUPER_SNAP_MAX_RADIUS_IMG = 60  # image-px cap on that radius once converted,
+                                   # so zooming way out doesn't turn an
+                                   # on-screen-reasonable search into a huge,
+                                   # slow, meaningless one.
+SUPER_SNAP_MIN_STRENGTH = 40  # the FIND_EDGES value (0-255) a pixel must
+                                # clear to count as "an edge" at all, not
+                                # just ordinary texture/sensor noise -- a
+                                # real, intentional edge (a part's outline,
+                                # a CAD line) reads far above this; picked
+                                # high enough that even a fairly grainy
+                                # photo's noise floor stays well under it.
+# Live on-canvas marker showing exactly where Snap Mode / Super Snap Mode
+# is currently about to pull a point to -- bright cyan, since it's used by
+# neither a line color (red/green/blue/orange) nor most photo content, so
+# it reads clearly against either.
+SNAP_INDICATOR_COLOR = "#00e5ff"
+SNAP_INDICATOR_RADIUS = 6  # canvas px
 PROJECT_EXT = ".imt"
 MAX_UNDO_STEPS = 50
 # .imt.json was this app's project extension before projects started embedding
@@ -910,6 +933,8 @@ class ProjectTab(ttk.Frame):
         self.rotation_turns = 0           # manual 90 deg-clockwise turns applied (0-3)
         self.image_bytes_cache = None     # raw bytes of the loaded image file, for embedding
                                             # a copy of it into the next Save Project
+        self._edge_map = None              # cached Super Snap edge-strength map, see
+        self._edge_map_for = None          # _ensure_edge_map (keyed by self.pil_image identity)
         self.dirty = False                # unsaved changes since last Save Project / load
 
         self.pan_start = None             # (canvas_x, canvas_y, view_x, view_y) mid-drag
@@ -1767,45 +1792,199 @@ class ProjectTab(ttk.Frame):
         dragged, so it doesn't snap onto its own other endpoint or its own
         body. Used for both drawing new lines and Shift-dragging an
         existing vertex; not applied to a Shift-dragged whole-line move
-        (translation, not point-placement)."""
-        if not self.app.snap_mode.get():
-            return ix, iy
-        tol_img = HIT_TOLERANCE / self.scale
-        best_pt, best_d = None, tol_img
-        for ln in self.lines:
-            if ln.id in exclude_ids:
-                continue
-            for vx, vy in ((ln.x1, ln.y1), (ln.x2, ln.y2)):
-                d = dist((ix, iy), (vx, vy))
+        (translation, not point-placement).
+
+        Super Snap Mode (_apply_edge_snap) is checked afterward, and only
+        gets a say when Snap Mode is off, or is on but found nothing within
+        tolerance here -- an existing vertex/line/circle is a stronger,
+        more exact match than a point along some nearby bit of visual
+        edge, so it wins outright whenever it has one. Both modes funnel
+        through this one function, so turning on either one helps every
+        caller equally -- new-line drawing, Shift-dragging a vertex, AND
+        the Circle tool's 3 click-points."""
+        if self.app.snap_mode.get():
+            tol_img = HIT_TOLERANCE / self.scale
+            best_pt, best_d = None, tol_img
+            for ln in self.lines:
+                if ln.id in exclude_ids:
+                    continue
+                for vx, vy in ((ln.x1, ln.y1), (ln.x2, ln.y2)):
+                    d = dist((ix, iy), (vx, vy))
+                    if d <= best_d:
+                        best_pt, best_d = (vx, vy), d
+            # A circle's CENTER is as meaningful a point as any line's
+            # vertex (e.g. snapping a new line's end to the exact center of
+            # a circle), so it's checked in this same top-priority tier.
+            for el in self.ellipses:
+                d = dist((ix, iy), (el.cx, el.cy))
                 if d <= best_d:
-                    best_pt, best_d = (vx, vy), d
-        # A circle's CENTER is as meaningful a point as any line's vertex
-        # (e.g. snapping a new line's end to the exact center of a circle),
-        # so it's checked in this same top-priority tier.
-        for el in self.ellipses:
-            d = dist((ix, iy), (el.cx, el.cy))
-            if d <= best_d:
-                best_pt, best_d = (el.cx, el.cy), d
-        if best_pt is not None:
-            return best_pt
-        for ln in self.lines:
-            if ln.id in exclude_ids:
+                    best_pt, best_d = (el.cx, el.cy), d
+            if best_pt is None:
+                for ln in self.lines:
+                    if ln.id in exclude_ids:
+                        continue
+                    proj = self._nearest_point_on_segment((ix, iy), (ln.x1, ln.y1), (ln.x2, ln.y2))
+                    d = dist((ix, iy), proj)
+                    if d <= best_d:
+                        best_pt, best_d = proj, d
+                # A circle's EDGE (its curve, not its 2 straight diameter
+                # lines, which the loop above already covers) is the same
+                # tier as snapping onto a line's body -- neither is as
+                # strong a match as an exact vertex/center, but either is
+                # still worth pulling onto.
+                for el in self.ellipses:
+                    semi_a, semi_b, phi = el.canonical(self)
+                    proj = ellipse_nearest_point(el.cx, el.cy, semi_a, semi_b, phi, ix, iy)
+                    d = dist((ix, iy), proj)
+                    if d <= best_d:
+                        best_pt, best_d = proj, d
+            if best_pt is not None:
+                return best_pt
+        if self.app.super_snap_mode.get():
+            return self._apply_edge_snap(ix, iy)
+        return ix, iy
+
+    def _ensure_edge_map(self):
+        """Build (once per image, cached by identity so loading a new image
+        or rotating invalidates it for free -- rotate_image reassigns
+        self.pil_image to a brand new object, and nothing else does) a
+        grayscale 'how strong is the visual edge here' map the same size
+        as the current image, for Super Snap Mode (_apply_edge_snap) to
+        search. A slight blur first keeps ordinary photo noise/JPEG
+        artifacts from reading as edges everywhere; FIND_EDGES is PIL's
+        own built-in edge-detection kernel -- bright wherever brightness
+        changes sharply in any direction, dark on flat/featureless areas --
+        enough to find a part's outline or a CAD line without pulling in a
+        heavier dependency like OpenCV just for this."""
+        if self.pil_image is None:
+            return None
+        if self._edge_map is not None and self._edge_map_for is self.pil_image:
+            return self._edge_map
+        gray = self.pil_image.convert("L").filter(ImageFilter.GaussianBlur(radius=1))
+        edges = gray.filter(ImageFilter.FIND_EDGES)
+        # Pillow's convolution filters can't apply their kernel right at
+        # the outermost ring of pixels (no neighbor on one side), so they
+        # leave it as a raw, unfiltered copy of the source's own grayscale
+        # value there instead of a real edge magnitude -- which, for any
+        # image with a non-near-black border, would otherwise read as a
+        # bogus "strong edge" running around the entire outside of the
+        # photo. Zero that 1px ring out explicitly; losing edge-snapping
+        # on the literal outermost pixel of the image is no real loss.
+        iw, ih = edges.size
+        ImageDraw.Draw(edges).rectangle([0, 0, iw - 1, ih - 1], outline=0)
+        self._edge_map = edges
+        self._edge_map_for = self.pil_image
+        return self._edge_map
+
+    def _apply_edge_snap(self, ix, iy):
+        """Super Snap Mode: pull (ix, iy) onto the strongest nearby edge in
+        the IMAGE ITSELF -- an actual visual boundary (a photographed
+        part's silhouette, a printed dimension line, a CAD drawing's own
+        lines) rather than something already drawn -- found by scanning a
+        small window around the point in the cached edge-strength map and
+        picking whichever pixel in it has the highest edge strength, as
+        long as it clears a minimum threshold (so clicking in a flat,
+        textureless area doesn't snap somewhere arbitrary). The window is
+        sized in SCREEN pixels, converted to image pixels via the current
+        zoom (and capped), so it covers roughly the same patch of screen
+        regardless of zoom level instead of ballooning into a huge search
+        when zoomed out. Falls back to the original point if nothing
+        qualifies."""
+        edge_map = self._ensure_edge_map()
+        if edge_map is None:
+            return ix, iy
+        iw, ih = edge_map.size
+        radius_img = min(SUPER_SNAP_MAX_RADIUS_IMG, max(1.0, SUPER_SNAP_RADIUS / self.scale))
+        x0 = max(0, int(math.floor(ix - radius_img)))
+        x1 = min(iw - 1, int(math.ceil(ix + radius_img)))
+        y0 = max(0, int(math.floor(iy - radius_img)))
+        y1 = min(ih - 1, int(math.ceil(iy + radius_img)))
+        if x0 > x1 or y0 > y1:
+            return ix, iy
+        px = edge_map.load()
+        r2 = radius_img * radius_img
+        best_xy, best_val = None, SUPER_SNAP_MIN_STRENGTH
+        for yy in range(y0, y1 + 1):
+            dy2 = (yy - iy) ** 2
+            if dy2 > r2:
                 continue
-            proj = self._nearest_point_on_segment((ix, iy), (ln.x1, ln.y1), (ln.x2, ln.y2))
-            d = dist((ix, iy), proj)
-            if d <= best_d:
-                best_pt, best_d = proj, d
-        # A circle's EDGE (its curve, not its 2 straight diameter lines,
-        # which the loop above already covers) is the same tier as
-        # snapping onto a line's body -- neither is as strong a match as an
-        # exact vertex/center, but either is still worth pulling onto.
-        for el in self.ellipses:
-            semi_a, semi_b, phi = el.canonical(self)
-            proj = ellipse_nearest_point(el.cx, el.cy, semi_a, semi_b, phi, ix, iy)
-            d = dist((ix, iy), proj)
-            if d <= best_d:
-                best_pt, best_d = proj, d
-        return best_pt if best_pt is not None else (ix, iy)
+            for xx in range(x0, x1 + 1):
+                dx = xx - ix
+                if dx * dx + dy2 > r2:
+                    continue
+                v = px[xx, yy]
+                if v > best_val:
+                    best_val = v
+                    best_xy = (xx, yy)
+        if best_xy is None:
+            return ix, iy
+        return float(best_xy[0]), float(best_xy[1])
+
+    # ------------------------------------------------- snap indicator (UI)
+    def _show_snap_indicator(self, cx, cy):
+        """Draw (replacing any previous one) a small cyan ring-plus-
+        crosshair at canvas position (cx, cy) -- wherever Snap Mode /
+        Super Snap Mode is currently about to pull the point to. Added
+        after Nick reported some lines weren't landing where he expected
+        with Super Snap on -- this makes the actual snap target visible
+        before you commit to a click, instead of a surprise after."""
+        r = SNAP_INDICATOR_RADIUS
+        self.canvas.delete("snap_indicator")
+        self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                 outline=SNAP_INDICATOR_COLOR, width=2,
+                                 tags=("snap_indicator",))
+        self.canvas.create_line(cx - r - 3, cy, cx + r + 3, cy,
+                                 fill=SNAP_INDICATOR_COLOR, width=1,
+                                 tags=("snap_indicator",))
+        self.canvas.create_line(cx, cy - r - 3, cx, cy + r + 3,
+                                 fill=SNAP_INDICATOR_COLOR, width=1,
+                                 tags=("snap_indicator",))
+
+    def _clear_snap_indicator(self):
+        self.canvas.delete("snap_indicator")
+
+    def _update_snap_indicator(self, ix, iy, exclude_ids=()):
+        """Compute whether Snap Mode / Super Snap Mode would currently
+        pull image-space point (ix, iy) onto something, and show/clear
+        the indicator accordingly. For callers that don't already need
+        their own _apply_snap() call for some other purpose (idle hover,
+        the Circle tool's point-by-point preview) -- a caller that
+        already calls _apply_snap() for the real snapped coordinate
+        (_update_temp_line, _snap_vertex_point) compares its own
+        before/after instead, so Super Snap's edge search never runs
+        twice for the same mouse-move."""
+        if not (self.app.snap_mode.get() or self.app.super_snap_mode.get()):
+            self._clear_snap_indicator()
+            return
+        sx, sy = self._apply_snap(ix, iy, exclude_ids=exclude_ids)
+        if (sx, sy) == (ix, iy):
+            self._clear_snap_indicator()
+            return
+        self._show_snap_indicator(*self.img_to_canvas(sx, sy))
+
+    def _snap_vertex_point(self, ln, ellipse, ix, iy, shift_held):
+        """Where a vertex being moved (Shift-dragging an existing line's
+        endpoint, or the click-to-follow variant of the same gesture)
+        should land right now, given its raw cursor position in image
+        space -- the ellipse-vs-plain-line dispatch shared by
+        on_canvas_drag, on_canvas_hover, and on_canvas_press's closing
+        click for vertex_follow_active, which also shows/clears the live
+        snap indicator so all 3 callers get that for free."""
+        if ellipse:
+            # Ellipse diameter endpoints reshape freely -- no collinear-
+            # extend constraint (that's a plain-line feature); the
+            # opposite end of this SAME diameter line is kept mirrored
+            # through the center, which is what actually redefines the
+            # ellipse's shape (see Ellipse.canonical).
+            fx, fy = self._apply_snap(ix, iy, exclude_ids=(ln.id,))
+        else:
+            ax, ay, orig_angle = self.vertex_move_anchor
+            fx, fy = self._constrained_vertex_point(ln, (ax, ay), orig_angle, ix, iy, shift_held)
+        if (fx, fy) != (ix, iy) and (self.app.snap_mode.get() or self.app.super_snap_mode.get()):
+            self._show_snap_indicator(*self.img_to_canvas(fx, fy))
+        else:
+            self._clear_snap_indicator()
+        return fx, fy
 
     def _parallel_reference(self):
         """The line a Shift-constrained drag should run parallel to: the
@@ -2085,17 +2264,7 @@ class ProjectTab(ttk.Frame):
             ln, idx = self.dragging_vertex
             ix2, iy2 = self.canvas_event_to_img(event)
             ellipse = self.ellipse_for_line(ln.id)
-            if ellipse:
-                # Ellipse diameter endpoints reshape freely, no collinear-
-                # extend constraint (that's a plain-line feature) -- and the
-                # opposite end of this SAME diameter line is kept mirrored
-                # through the center, which is what actually redefines the
-                # ellipse's shape (see Ellipse.canonical).
-                fx, fy = self._apply_snap(ix2, iy2, exclude_ids=(ln.id,))
-            else:
-                ax, ay, orig_angle = self.vertex_move_anchor
-                fx, fy = self._constrained_vertex_point(
-                    ln, (ax, ay), orig_angle, ix2, iy2, bool(event.state & 0x0001))
+            fx, fy = self._snap_vertex_point(ln, ellipse, ix2, iy2, bool(event.state & 0x0001))
             if idx == 1:
                 ln.x1, ln.y1 = fx, fy
             else:
@@ -2103,6 +2272,7 @@ class ProjectTab(ttk.Frame):
             if ellipse:
                 self.mirror_diameter_endpoint(ellipse, ln, idx)
                 ellipse.recompute_shape(self)
+            self._clear_snap_indicator()  # this click just placed it -- nothing left to preview
             self.vertex_follow_active = False
             self.dragging_vertex = None
             self.vertex_move_anchor = None
@@ -2129,6 +2299,7 @@ class ProjectTab(ttk.Frame):
                 self.circle_points = []
             ix, iy = self._apply_snap(ix, iy)
             self.circle_points.append((ix, iy))
+            self._clear_snap_indicator()  # this click just placed it -- nothing left to preview
             if len(self.circle_points) == 1:
                 self.app.set_status(
                     "Circle: click a point on its circumference (1st diameter).")
@@ -2305,17 +2476,7 @@ class ProjectTab(ttk.Frame):
                 self.press_moved = True
             ix, iy = self.canvas_to_img(event.x, event.y)
             ellipse = self.ellipse_for_line(ln.id)
-            if ellipse:
-                # Ellipse diameter endpoints reshape freely -- no collinear-
-                # extend constraint (that's a plain-line feature); the
-                # opposite end of this SAME diameter line is kept mirrored
-                # through the center, which is what actually redefines the
-                # ellipse's shape (see Ellipse.canonical).
-                ix, iy = self._apply_snap(ix, iy, exclude_ids=(ln.id,))
-            else:
-                ax, ay, orig_angle = self.vertex_move_anchor
-                ix, iy = self._constrained_vertex_point(ln, (ax, ay), orig_angle, ix, iy,
-                                                          bool(event.state & 0x0001))
+            ix, iy = self._snap_vertex_point(ln, ellipse, ix, iy, bool(event.state & 0x0001))
             if idx == 1:
                 ln.x1, ln.y1 = ix, iy
             else:
@@ -2365,10 +2526,16 @@ class ProjectTab(ttk.Frame):
                 ex, ey = self._constrain_to_reference(ix1, iy1, ix2, iy2, ref)
                 cx, cy = self.img_to_canvas(ex, ey)
 
-        if self.app.snap_mode.get():  # Snap Mode: pull onto nearby geometry
+        if self.app.snap_mode.get() or self.app.super_snap_mode.get():  # pull onto nearby geometry/edges
             ix2, iy2 = self.canvas_to_img(cx, cy)
             sx2, sy2 = self._apply_snap(ix2, iy2)
             cx, cy = self.img_to_canvas(sx2, sy2)
+            if (sx2, sy2) != (ix2, iy2):
+                self._show_snap_indicator(cx, cy)
+            else:
+                self._clear_snap_indicator()
+        else:
+            self._clear_snap_indicator()
 
         color_hex = AXIS_COLORS[self.app.current_color.get()]["hex"]
         if self.drag_temp_id:
@@ -2394,12 +2561,7 @@ class ProjectTab(ttk.Frame):
             ln, idx = self.dragging_vertex
             ix, iy = self.canvas_to_img(event.x, event.y)
             ellipse = self.ellipse_for_line(ln.id)
-            if ellipse:
-                ix, iy = self._apply_snap(ix, iy, exclude_ids=(ln.id,))
-            else:
-                ax, ay, orig_angle = self.vertex_move_anchor
-                ix, iy = self._constrained_vertex_point(ln, (ax, ay), orig_angle, ix, iy,
-                                                          bool(event.state & 0x0001))
+            ix, iy = self._snap_vertex_point(ln, ellipse, ix, iy, bool(event.state & 0x0001))
             if idx == 1:
                 ln.x1, ln.y1 = ix, iy
             else:
@@ -2414,7 +2576,15 @@ class ProjectTab(ttk.Frame):
             self._update_circle_preview(event)
             return
 
+        if self.app.mode.get() == "circle":
+            # No point placed yet -- still show where the center click
+            # would snap to, same as idle hover does in Draw mode below.
+            ix, iy = self.canvas_to_img(event.x, event.y)
+            self._update_snap_indicator(ix, iy)
+            return
+
         if self.app.mode.get() != "draw":
+            self._clear_snap_indicator()
             return
 
         if self.click_draw_start is not None:
@@ -2431,8 +2601,10 @@ class ProjectTab(ttk.Frame):
                 self.canvas.config(cursor="fleur")
             else:
                 self.canvas.config(cursor="crosshair")
+            self._clear_snap_indicator()  # this is a move/select gesture, not a new point
             return
 
+        self._update_snap_indicator(ix, iy)
         hit = self.find_vertex_near(ix, iy, tol_img)
         if hit:
             self.canvas.config(cursor="hand2")
@@ -2519,6 +2691,7 @@ class ProjectTab(ttk.Frame):
         if self.drag_temp_id:
             self.canvas.delete(self.drag_temp_id)
             self.drag_temp_id = None
+        self._clear_snap_indicator()  # this click just placed the endpoint -- nothing left to preview
 
         parallel_to = None
         if shift_held:
@@ -2527,7 +2700,7 @@ class ProjectTab(ttk.Frame):
                 ix2, iy2 = self._constrain_to_reference(ix1, iy1, ix2, iy2, ref)
                 parallel_to = ref.id
 
-        if self.app.snap_mode.get():
+        if self.app.snap_mode.get() or self.app.super_snap_mode.get():
             ix2, iy2 = self._apply_snap(ix2, iy2)
 
         if dist((ix1, iy1), (ix2, iy2)) < 3 / self.scale:
@@ -2639,8 +2812,12 @@ class ProjectTab(ttk.Frame):
         if self._circle_preview_ids:
             self.canvas.delete(*self._circle_preview_ids)
             self._circle_preview_ids = []
-        ix, iy = self.canvas_to_img(event.x, event.y)
-        ix, iy = self._apply_snap(ix, iy)
+        raw_ix, raw_iy = self.canvas_to_img(event.x, event.y)
+        ix, iy = self._apply_snap(raw_ix, raw_iy)
+        if (ix, iy) != (raw_ix, raw_iy) and (self.app.snap_mode.get() or self.app.super_snap_mode.get()):
+            self._show_snap_indicator(*self.img_to_canvas(ix, iy))
+        else:
+            self._clear_snap_indicator()
         cx, cy = self.circle_points[0]
         color_hex = ORANGE_META["hex"]
 
@@ -2708,6 +2885,7 @@ class ProjectTab(ttk.Frame):
         self.drag_start_img = None
         self.cancel_click_draw()
         self.cancel_circle()
+        self._clear_snap_indicator()
         self.canvas.config(cursor="crosshair" if self.app.mode.get() in ("draw", "circle") else "hand2")
 
     def cancel_click_draw(self, event=None):
@@ -3547,6 +3725,13 @@ class App:
         # line's body, within the usual hit-test tolerance. See
         # ProjectTab._apply_snap.
         self.snap_mode = tk.BooleanVar(value=False)
+        # Super Snap Mode (toggled by the 'E' key, the toolbar checkbutton,
+        # or the Edit menu) -- works alongside Snap Mode or on its own, and
+        # pulls a placed/dragged point onto the nearest strong EDGE
+        # actually visible in the photo itself (a part's outline, a
+        # printed line, a CAD drawing) rather than only onto already-drawn
+        # lines/circles. See ProjectTab._apply_edge_snap.
+        self.super_snap_mode = tk.BooleanVar(value=False)
         # Ctrl+C/Ctrl+V's line clipboard (see _copy_image_shortcut/
         # _paste_image_shortcut) -- a list of Line.to_dict()s. Separate
         # from the system clipboard entirely: copying a SELECTED line
@@ -3582,6 +3767,8 @@ class App:
         self.root.bind("<P>", self._make_parallel_shortcut)
         self.root.bind("<s>", self._snap_mode_shortcut)
         self.root.bind("<S>", self._snap_mode_shortcut)
+        self.root.bind("<e>", self._super_snap_mode_shortcut)
+        self.root.bind("<E>", self._super_snap_mode_shortcut)
         self.root.bind("<space>", self._fit_to_window_shortcut)
         self.root.bind("<Left>", lambda e: self._switch_tab_shortcut(-1))
         self.root.bind("<Right>", lambda e: self._switch_tab_shortcut(1))
@@ -3666,6 +3853,7 @@ class App:
         editmenu.add_command(label="Make Parallel...", accelerator="P",
                               command=lambda: self._dispatch("toggle_make_parallel"))
         editmenu.add_checkbutton(label="Snap Mode", accelerator="S", variable=self.snap_mode)
+        editmenu.add_checkbutton(label="Super Snap Mode", accelerator="E", variable=self.super_snap_mode)
         editmenu.add_separator()
         editmenu.add_command(label="Rotate Image 90°", command=lambda: self._dispatch("rotate_image"))
         menubar.add_cascade(label="Edit", menu=editmenu)
@@ -3844,6 +4032,7 @@ class App:
             command=lambda: self._dispatch("toggle_make_parallel"))
         self.parallel_button.pack(side="left", padx=2)
         ttk.Checkbutton(bar, text="Snap (S)", variable=self.snap_mode).pack(side="left", padx=2)
+        ttk.Checkbutton(bar, text="Super Snap (E)", variable=self.super_snap_mode).pack(side="left", padx=2)
 
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(bar, text="New Tab", command=self.new_tab).pack(side="left", padx=2)
@@ -3944,6 +4133,18 @@ class App:
             "you're Shift-dragging -- jump onto a nearby vertex, or the nearest "
             "point along a nearby line if no vertex is close enough. Off by "
             "default.\n"
+            "11b. Super Snap Mode (toolbar checkbox, Edit menu, or press E) "
+            "works alongside Snap Mode, or on its own, and pulls a placed or "
+            "dragged point onto the nearest strong EDGE actually visible in "
+            "the photo itself -- a part's outline, a printed line, a CAD "
+            "drawing exported to an image or PDF -- instead of only onto "
+            "already-drawn lines/circles. Helps the Circle tool's 3 "
+            "click-points land exactly on a part's edge too, since both "
+            "modes go through the same snapping step. Whenever either mode "
+            "would actually pull your cursor onto something, a small cyan "
+            "ring+crosshair lights up right at that exact point, live, "
+            "before you click -- so you can see where a click will land "
+            "instead of being surprised after. Off by default.\n"
             "12. Ctrl+Z undoes and Ctrl+Y (or Ctrl+Shift+Z) redoes -- drawing a "
             "line, deleting line(s), dragging an endpoint or moving a whole "
             "line, Make Parallel, a known-length or Display-section change, and "
@@ -4171,6 +4372,22 @@ class App:
         self.set_status(f"Snap mode {'on' if self.snap_mode.get() else 'off'} -- "
                          f"placing or moving a vertex now "
                          f"{'snaps to nearby lines/vertices' if self.snap_mode.get() else 'no longer snaps'}.")
+        return "break"
+
+    def _super_snap_mode_shortcut(self, event=None):
+        """'E' toggles Super Snap Mode -- guarded the same way as 'S' (Snap
+        Mode) so typing 'e' in a text field isn't hijacked."""
+        tab = self.active_tab()
+        guarded = ()
+        if tab is not None:
+            guarded = (tab.known_length_entry, tab.known_unit_box, tab.display_mode_box,
+                       tab.display_unit_box, tab.display_denominator_box)
+        if self.root.focus_get() in guarded:
+            return None
+        self.super_snap_mode.set(not self.super_snap_mode.get())
+        self.set_status(f"Super Snap mode {'on' if self.super_snap_mode.get() else 'off'} -- "
+                         f"placing or moving a vertex now "
+                         f"{'snaps onto nearby edges in the photo itself' if self.super_snap_mode.get() else 'no longer snaps onto image edges'}.")
         return "break"
 
     def _paste_image_shortcut(self, event=None):
@@ -4921,6 +5138,7 @@ class App:
                     "window_geometry": self.root.geometry(),
                     "window_state": window_state,
                     "snap_mode": self.snap_mode.get(),
+                    "super_snap_mode": self.super_snap_mode.get(),
                     "open_dialog_geometry": self.open_dialog_geometry}
             os.makedirs(os.path.dirname(SESSION_PATH), exist_ok=True)
             tmp = SESSION_PATH + ".tmp"
@@ -5099,6 +5317,8 @@ class App:
             self.show_label_details.set(data["show_label_details"])
         if isinstance(data.get("snap_mode"), bool):
             self.snap_mode.set(data["snap_mode"])
+        if isinstance(data.get("super_snap_mode"), bool):
+            self.super_snap_mode.set(data["super_snap_mode"])
         if data.get("open_dialog_geometry"):
             self.open_dialog_geometry = data["open_dialog_geometry"]
         if data.get("window_geometry"):
