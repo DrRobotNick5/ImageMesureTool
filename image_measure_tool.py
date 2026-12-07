@@ -1596,9 +1596,23 @@ class ProjectTab(ttk.Frame):
         actively zooming/panning. Used only for the live, interactive
         renders (see _schedule_render()), which fire on every single
         mouse-wheel tick or drag step; a final LANCZOS pass fires shortly
-        after things stop moving, so the image still ends up crisp."""
+        after things stop moving, so the image still ends up crisp.
+        Also clears any stale snap indicator: the ring/crosshair is drawn
+        in raw canvas-pixel coordinates, and panning/zooming moves the
+        view without otherwise touching it (nothing in zoom()/
+        on_pan_drag() repositions or clears it), so a snap indicator left
+        showing right as a pan/zoom gesture starts would stay frozen on
+        screen while everything underneath correctly moves -- looking
+        exactly like "pan and zoom broke". Clearing it here is safe even
+        for callers that redraw while the user is mid-drag (drawing a new
+        line, dragging a vertex): those go through redraw() directly, not
+        _render_image(), so their own live indicator is untouched; if a
+        pan/zoom happens to interleave with one of those drags, the very
+        next mouse-move redraws the indicator fresh at the correct spot
+        anyway."""
         if not self.pil_image:
             return
+        self.canvas.delete("snap_indicator")
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
         iw, ih = self.pil_image.width, self.pil_image.height
@@ -2010,21 +2024,40 @@ class ProjectTab(ttk.Frame):
         ref's direction, so the new segment is parallel to ref."""
         return self._project_onto_direction(ix1, iy1, ix2, iy2, ref.angle())
 
+    def _constrain_to_axis(self, ax, ay, px, py):
+        """Project (px, py) onto a strictly horizontal or vertical line
+        through (ax, ay) -- whichever axis is closer to the raw direction
+        from (ax, ay) to (px, py) -- for the hold-to-constrain axis key
+        (Alt, either side -- see App.ortho_key_down) while drawing a new
+        line or dragging an existing vertex. Picking whichever axis has
+        the LARGER of the two displacements naturally gives the nearest
+        of the 4 axis-aligned directions with no angle/trig needed for
+        that choice -- horizontal if the point is already more horizontal
+        than vertical from the anchor, else vertical."""
+        dx, dy = px - ax, py - ay
+        angle = 0.0 if abs(dx) >= abs(dy) else math.pi / 2
+        return self._project_onto_direction(ax, ay, px, py, angle)
+
     def _constrained_vertex_point(self, ln, anchor, orig_angle, ix, iy, shift_held):
         """Where a vertex being moved (drawing aside -- this is for an
         EXISTING line's endpoint via Shift+grab) should land right now.
-        Shift held: project onto the ray through `anchor` -- the line's
-        OTHER, fixed endpoint -- running in `orig_angle`, the line's own
-        direction as of the moment this move started (captured once, not
-        re-read live, since the line's current angle changes as the point
-        moves). That's what lets you extend or shorten a line while
-        keeping it perfectly collinear with itself, the vertex-move
+        The hold-to-constrain axis key (Alt), if held, wins outright over
+        everything else below and pulls the point onto a strictly
+        horizontal/vertical line from `anchor` (see _constrain_to_axis).
+        Otherwise, Shift held: project onto the ray through `anchor` --
+        the line's OTHER, fixed endpoint -- running in `orig_angle`, the
+        line's own direction as of the moment this move started (captured
+        once, not re-read live, since the line's current angle changes as
+        the point moves). That's what lets you extend or shorten a line
+        while keeping it perfectly collinear with itself, the vertex-move
         equivalent of Shift constraining a new line parallel to a
-        reference. Shift not held: the point moves freely. Either way,
+        reference. Neither held: the point moves freely. Either way,
         Snap Mode (if on) is applied last, excluding this line itself so
         it never snaps onto its own other endpoint or its own body."""
-        if shift_held:
-            ax, ay = anchor
+        ax, ay = anchor
+        if self.app.ortho_key_down:
+            ix, iy = self._constrain_to_axis(ax, ay, ix, iy)
+        elif shift_held:
             ix, iy = self._project_onto_direction(ax, ay, ix, iy, orig_angle)
         return self._apply_snap(ix, iy, exclude_ids=(ln.id,))
 
@@ -2099,56 +2132,90 @@ class ProjectTab(ttk.Frame):
         self.app.refresh_toolbar_hint(self)
         self._apply_parallel(ref_id, picked_id)
 
-    def _apply_parallel(self, ref_id, target_id):
-        """Rotate the target line around its OWN first endpoint (x1, y1
-        stays fixed) so it runs in the same direction as the reference
-        line, keeping the target's own pixel length exactly as it was --
-        this only changes direction, never length or the calibration/known
-        length either line already has. Whichever of the two directions
-        along that line (ref's angle, or its exact opposite) is closer to
-        the target's current direction is used, so the line pivots into
-        place rather than unexpectedly flipping end-for-end."""
-        ref = self._line_by_id(ref_id)
-        target = self._line_by_id(target_id)
-        if not ref or not target:
-            return
+    def _rotate_line_to_angle(self, target, axis_angle):
+        """Core shared by Make Parallel and Make Horizontal/Vertical:
+        rotate `target` around its OWN first endpoint (x1, y1 stays
+        fixed) so it runs along axis_angle (radians) -- or its exact
+        opposite, whichever is closer to its current direction, so it
+        pivots into place rather than unexpectedly flipping end-for-end
+        -- keeping its own pixel length exactly as it was. This only
+        ever changes direction, never length or the calibration/known
+        length the line already has. An ellipse's diameter line can't
+        just pivot around one endpoint like an ordinary line (that would
+        leave it off its own circle) -- instead it ROTATES within its
+        already-fixed ellipse boundary to the nearest point in that
+        direction, same mechanism as a manual rotate (Ctrl+Shift-drag) --
+        see rotating_diameter / ellipse_param_for_direction. Caller is
+        responsible for push_undo/mark_dirty/redraw/selection/status --
+        this only touches target's (and, for an ellipse, its diameter
+        partner's) coordinates. Returns False (no-op) if target has zero
+        length."""
         length = target.pixel_length()
         if length <= 0:
-            return
-        ref_ang = ref.angle()
+            return False
         cur_ang = target.angle()
 
         def ang_diff(a, b):
             return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
 
-        use_ang = ref_ang if ang_diff(ref_ang, cur_ang) <= ang_diff(ref_ang + math.pi, cur_ang) \
-            else ref_ang + math.pi
+        use_ang = axis_angle if ang_diff(axis_angle, cur_ang) <= ang_diff(axis_angle + math.pi, cur_ang) \
+            else axis_angle + math.pi
 
         ellipse = self.ellipse_for_line(target.id)
         if ellipse:
-            # A Circle diameter line can't just pivot around one endpoint
-            # like an ordinary line (that would leave it off its own
-            # circle) -- instead it ROTATES within its already-fixed
-            # ellipse boundary to the nearest point in the reference's
-            # direction, same mechanism as a manual rotate (Ctrl+Shift-
-            # drag) -- see rotating_diameter / ellipse_param_for_direction.
             semi_a, semi_b, phi = ellipse.canonical(self)
             dx, dy = math.cos(use_ang), math.sin(use_ang)
             t = ellipse_param_for_direction(ellipse.cx, ellipse.cy, semi_a, semi_b, phi, dx, dy)
             px, py = ellipse_point_at(ellipse.cx, ellipse.cy, semi_a, semi_b, phi, t)
-            self._push_undo()
             target.x2, target.y2 = px, py
             self.mirror_diameter_endpoint(ellipse, target, 2)
         else:
-            self._push_undo()
             target.x2 = target.x1 + length * math.cos(use_ang)
             target.y2 = target.y1 + length * math.sin(use_ang)
+        return True
+
+    def _apply_parallel(self, ref_id, target_id):
+        """Make Parallel's own use of _rotate_line_to_angle: rotate the
+        target line to the reference line's own direction."""
+        ref = self._line_by_id(ref_id)
+        target = self._line_by_id(target_id)
+        if not ref or not target or target.pixel_length() <= 0:
+            return
+        self._push_undo()
+        self._rotate_line_to_angle(target, ref.angle())
         target.parallel_to = ref.id
         self.mark_dirty()
         self.select_line(target.id)
         self.app.set_status(
             f"Line #{target.id} ({target.color}) is now parallel to "
             f"line #{ref.id} ({ref.color}).")
+
+    def make_selected_horizontal(self):
+        self._make_selected_axis_aligned(0.0, "horizontal")
+
+    def make_selected_vertical(self):
+        self._make_selected_axis_aligned(math.pi / 2, "vertical")
+
+    def _make_selected_axis_aligned(self, axis_angle, axis_name):
+        """Edit menu / toolbar button / H or V key: rotate every currently
+        selected line to run exactly horizontal or vertical, each
+        pivoting around its own first endpoint and keeping its own pixel
+        length exactly as it was -- see _rotate_line_to_angle. Applies to
+        every selected line independently, same as Delete Selected does,
+        not just a single one -- so selecting several lines at once and
+        pressing H/V squares up all of them in one go."""
+        targets = [t for t in (self._line_by_id(i) for i in self.selected_line_ids)
+                   if t and t.pixel_length() > 0]
+        if not targets:
+            self.app.set_status("Select a line first.")
+            return
+        self._push_undo()
+        for target in targets:
+            self._rotate_line_to_angle(target, axis_angle)
+        self.mark_dirty()
+        self.redraw()
+        plural = "line" if len(targets) == 1 else "lines"
+        self.app.set_status(f"Made {len(targets)} {plural} {axis_name}.")
 
     # ------------------------------------------------------------- undo/redo
     def _snapshot(self):
@@ -2511,15 +2578,22 @@ class ProjectTab(ttk.Frame):
 
     def _update_temp_line(self, ix1, iy1, cx, cy, shift_held):
         """Draw/update the dashed preview line from image point (ix1, iy1)
-        to the current cursor position (cx, cy), applying the
-        Shift-parallel constraint if held. Shared by hold-and-drag
-        drawing, click-to-click drawing, and re-establishing the preview
-        after a zoom/pan/resize wipes the canvas mid-draw (see
-        _restore_temp_line) -- that last caller has no real event to read
-        a live Shift state from, so it always passes False."""
+        to the current cursor position (cx, cy), applying the hold-to-
+        constrain axis key (Alt -- see App.ortho_key_down) or the
+        Shift-parallel constraint, whichever is active (axis wins if
+        both are somehow held at once). Shared by hold-and-drag drawing,
+        click-to-click drawing, and re-establishing the preview after a
+        zoom/pan/resize wipes the canvas mid-draw (see _restore_temp_line)
+        -- that last caller has no real event to read a live Shift state
+        from, so it always passes False (Alt, read from the app-wide
+        flag rather than the event, still applies normally even there)."""
         sx, sy = self.img_to_canvas(ix1, iy1)
 
-        if shift_held:  # Shift held: constrain to parallel reference
+        if self.app.ortho_key_down:  # Alt held: constrain to horizontal/vertical
+            ix2, iy2 = self.canvas_to_img(cx, cy)
+            ex, ey = self._constrain_to_axis(ix1, iy1, ix2, iy2)
+            cx, cy = self.img_to_canvas(ex, ey)
+        elif shift_held:  # Shift held: constrain to parallel reference
             ref = self._parallel_reference()
             if ref:
                 ix2, iy2 = self.canvas_to_img(cx, cy)
@@ -2694,7 +2768,9 @@ class ProjectTab(ttk.Frame):
         self._clear_snap_indicator()  # this click just placed the endpoint -- nothing left to preview
 
         parallel_to = None
-        if shift_held:
+        if self.app.ortho_key_down:  # Alt held: constrain to horizontal/vertical
+            ix2, iy2 = self._constrain_to_axis(ix1, iy1, ix2, iy2)
+        elif shift_held:
             ref = self._parallel_reference()
             if ref:
                 ix2, iy2 = self._constrain_to_reference(ix1, iy1, ix2, iy2, ref)
@@ -3732,6 +3808,16 @@ class App:
         # printed line, a CAD drawing) rather than only onto already-drawn
         # lines/circles. See ProjectTab._apply_edge_snap.
         self.super_snap_mode = tk.BooleanVar(value=False)
+        # Hold-to-constrain axis key (Alt, either side) for drawing a new
+        # line or dragging an existing vertex -- while held, the point
+        # being placed is pulled onto a strictly horizontal or vertical
+        # line from its anchor, whichever is closer to the raw cursor
+        # direction (see ProjectTab._constrain_to_axis). Tracked as a
+        # plain flag from dedicated KeyPress/KeyRelease bindings (see
+        # _set_ortho_held) rather than read out of the mouse event's own
+        # state bitmask, since Alt's bit position there isn't consistent
+        # across platforms -- this way it doesn't matter.
+        self.ortho_key_down = False
         # Ctrl+C/Ctrl+V's line clipboard (see _copy_image_shortcut/
         # _paste_image_shortcut) -- a list of Line.to_dict()s. Separate
         # from the system clipboard entirely: copying a SELECTED line
@@ -3765,6 +3851,19 @@ class App:
         self.root.bind("<BackSpace>", self._delete_selected_shortcut)
         self.root.bind("<p>", self._make_parallel_shortcut)
         self.root.bind("<P>", self._make_parallel_shortcut)
+        self.root.bind("<h>", self._make_horizontal_shortcut)
+        self.root.bind("<H>", self._make_horizontal_shortcut)
+        self.root.bind("<v>", self._make_vertical_shortcut)
+        self.root.bind("<V>", self._make_vertical_shortcut)
+        # Hold-to-constrain axis key -- see ortho_key_down above. Bound to
+        # both Alt_L/Alt_R, and cleared on <FocusOut> too so a stuck "held"
+        # state can't survive Alt-Tabbing away (or anything else) while
+        # it's down and never getting a matching KeyRelease.
+        self.root.bind("<KeyPress-Alt_L>", lambda e: self._set_ortho_held(True))
+        self.root.bind("<KeyPress-Alt_R>", lambda e: self._set_ortho_held(True))
+        self.root.bind("<KeyRelease-Alt_L>", lambda e: self._set_ortho_held(False))
+        self.root.bind("<KeyRelease-Alt_R>", lambda e: self._set_ortho_held(False))
+        self.root.bind("<FocusOut>", lambda e: self._set_ortho_held(False))
         self.root.bind("<s>", self._snap_mode_shortcut)
         self.root.bind("<S>", self._snap_mode_shortcut)
         self.root.bind("<e>", self._super_snap_mode_shortcut)
@@ -3852,6 +3951,10 @@ class App:
                               command=lambda: self._dispatch("compare_selected"))
         editmenu.add_command(label="Make Parallel...", accelerator="P",
                               command=lambda: self._dispatch("toggle_make_parallel"))
+        editmenu.add_command(label="Make Horizontal", accelerator="H",
+                              command=lambda: self._dispatch("make_selected_horizontal"))
+        editmenu.add_command(label="Make Vertical", accelerator="V",
+                              command=lambda: self._dispatch("make_selected_vertical"))
         editmenu.add_checkbutton(label="Snap Mode", accelerator="S", variable=self.snap_mode)
         editmenu.add_checkbutton(label="Super Snap Mode", accelerator="E", variable=self.super_snap_mode)
         editmenu.add_separator()
@@ -4031,6 +4134,10 @@ class App:
             bar, text="Make Parallel (P)",
             command=lambda: self._dispatch("toggle_make_parallel"))
         self.parallel_button.pack(side="left", padx=2)
+        ttk.Button(bar, text="Make Horizontal (H)",
+                   command=lambda: self._dispatch("make_selected_horizontal")).pack(side="left", padx=2)
+        ttk.Button(bar, text="Make Vertical (V)",
+                   command=lambda: self._dispatch("make_selected_vertical")).pack(side="left", padx=2)
         ttk.Checkbutton(bar, text="Snap (S)", variable=self.snap_mode).pack(side="left", padx=2)
         ttk.Checkbutton(bar, text="Super Snap (E)", variable=self.super_snap_mode).pack(side="left", padx=2)
 
@@ -4106,11 +4213,22 @@ class App:
             "(they don't need to be the same color), even without calibrating "
             "a whole axis.\n"
             "7. Hold Shift while drawing a new line to lock its direction "
-            "parallel to the selected line (or the last line drawn).\n"
-            "8. 'Make Parallel' (toolbar button, Edit menu, or press P) does the "
-            "same thing to a line you already drew, instead of only while "
-            "drawing a new one -- pick a reference line, then the line to "
-            "rotate to match it (its length doesn't change), using the photo "
+            "parallel to the selected line (or the last line drawn). Hold Alt "
+            "instead (either side) to lock it to whichever of horizontal/"
+            "vertical it's closer to -- also works while Shift-dragging an "
+            "existing line's endpoint, and Alt wins if both are somehow held "
+            "at once.\n"
+            "7b. 'Make Horizontal' (toolbar button, Edit menu, or press H) and "
+            "'Make Vertical' (same, or press V) do the Alt-drawing constraint "
+            "to a line (or several -- every currently selected one) you "
+            "already drew, instead of only while drawing a new one -- each "
+            "line pivots around its own first point to exactly that axis, "
+            "keeping its length the same, same mechanism as Make Parallel "
+            "below.\n"
+            "8. 'Make Parallel' (toolbar button, Edit menu, or press P) does "
+            "the same pivot-without-changing-length thing, but to another "
+            "line's direction instead of a fixed axis -- pick a reference "
+            "line, then the line to rotate to match it, using the photo "
             "or the side list in any combination. Esc cancels.\n"
             "9. 'Rotate 90°' rotates the photo a quarter turn clockwise and keeps "
             "every line attached to the same spot on the image.\n"
@@ -4273,6 +4391,9 @@ class App:
         if tab:
             tab.on_mode_changed()
 
+    def _set_ortho_held(self, held):
+        self.ortho_key_down = held
+
     def _on_fraction_denominator_change(self, *args):
         # Every open tab may have lines currently shown as fractions, not
         # just the active one -- redraw all of them so the new rounding
@@ -4356,6 +4477,34 @@ class App:
         if self.root.focus_get() in guarded:
             return None
         tab.toggle_make_parallel()
+        return "break"
+
+    def _make_horizontal_shortcut(self, event=None):
+        """'H' makes every selected line horizontal -- guarded the same
+        way as 'P' (Make Parallel) so typing 'h' in a text field isn't
+        hijacked."""
+        tab = self.active_tab()
+        if tab is None:
+            return None
+        guarded = (tab.known_length_entry, tab.known_unit_box, tab.display_mode_box,
+                   tab.display_unit_box, tab.display_denominator_box)
+        if self.root.focus_get() in guarded:
+            return None
+        tab.make_selected_horizontal()
+        return "break"
+
+    def _make_vertical_shortcut(self, event=None):
+        """'V' makes every selected line vertical -- guarded the same way
+        as 'P' (Make Parallel) so typing 'v' in a text field isn't
+        hijacked."""
+        tab = self.active_tab()
+        if tab is None:
+            return None
+        guarded = (tab.known_length_entry, tab.known_unit_box, tab.display_mode_box,
+                   tab.display_unit_box, tab.display_denominator_box)
+        if self.root.focus_get() in guarded:
+            return None
+        tab.make_selected_vertical()
         return "break"
 
     def _snap_mode_shortcut(self, event=None):
